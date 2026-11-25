@@ -3,11 +3,23 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { RoleProfile } from './types';
 export const roleCatalog = [
-  {id:'manager',name:'개발 팀장',folder:'개발 팀장'},
   {id:'frontend',name:'프론트엔드 개발자',folder:'프론트엔드 개발자'},
   {id:'backend',name:'백엔드 개발자',folder:'백엔드 개발자'},
   {id:'fullstack',name:'풀스택 개발자',folder:'풀스택 개발자'},
   {id:'designer',name:'UI/UX 디자이너',folder:'UI UX 디자이너'},
+  {id:'qa',name:'QA 엔지니어',folder:'QA 엔지니어'},
+  {id:'ai-fullstack',name:'AI 풀스택 엔지니어',folder:'AI 풀스택 엔지니어'},
+  {id:'vision-fullstack',name:'비젼 풀스택 엔지니어',folder:'비젼 풀스택 엔지니어'},
+  {id:'interactive-artist',name:'인터랙티브 아티스트',folder:'인터랙티브 아티스트'},
+  {id:'ai-planner',name:'AI 기획자',folder:'AI 기획자'},
+  {id:'patent-attorney',name:'변리사',folder:'변리사'},
+  {id:'product-counsel',name:'제품 법무 담당 사내변호사(Product Counsel)',folder:'제품 법무 담당 사내변호사(Product Counsel)'},
+  {id:'app-service-planner',name:'앱 서비스 기획자',folder:'앱 서비스 기획자'},
+  {id:'business-strategist',name:'사업전략 기획자(Business Strategist)',folder:'사업전략 기획자(Business Strategist)'},
+  {id:'product-development-engineer',name:'제품 개발 엔지니어',folder:'제품 개발 엔지니어'},
+  {id:'robotics-engineer',name:'로봇 엔지니어',folder:'로봇 엔지니어'},
+  {id:'physical-ai-engineer',name:'피지컬 AI 엔지니어',folder:'피지컬 AI 엔지니어'},
+  {id:'3d-artist',name:'3D 아티스트',folder:'3D 아티스트'},
 ];
 function location(root:string,id:string,create=false) {
   const role=roleCatalog.find(r=>r.id===id);

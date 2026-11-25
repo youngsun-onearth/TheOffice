@@ -98,6 +98,7 @@ export class CodexClient extends EventEmitter implements CodexTransport {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
+    this.emit('connection-diagnostic', {event: 'server-start', serverPid: child.pid, appVersion: require('../package.json').version});
     child.stdin.on("error", () => {});
     child.stderr.on("data", (b) => {
       this.diagnostics = (this.diagnostics + b.toString()).slice(-2000);
@@ -160,15 +161,25 @@ export class CodexClient extends EventEmitter implements CodexTransport {
     return new Promise((resolve, reject) => {
       if (options.signal?.aborted) { reject(options.signal.reason); return; }
       const id = ++this.seq;
+      const startedAt = Date.now();
+      const diagnostic = (event: string, error?: Error) => {
+        if (!['initialize','thread/start','thread/resume','thread/read','thread/unsubscribe','turn/start'].includes(method)) return;
+        this.emit('connection-diagnostic', {event, method, requestId: id, threadId: (params as {threadId?: string})?.threadId,
+          elapsedMs: Date.now() - startedAt, errorType: error?.constructor.name,
+          errorCode: error instanceof CodexRpcError ? error.code : undefined});
+      };
+      diagnostic('rpc-start');
       const abort = () => {
         this.pending.delete(id);
         cleanup();
+        diagnostic('rpc-aborted');
         reject(options.signal?.reason || new Error("요청을 중지했습니다."));
       };
       const timeoutMs = options.timeoutMs ?? 60000;
       const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id);
         cleanup();
+        diagnostic('rpc-timeout');
         reject(new CodexRequestTimeout(method));
       }, timeoutMs) : undefined;
       const cleanup = () => {
@@ -176,12 +187,16 @@ export class CodexClient extends EventEmitter implements CodexTransport {
         options.signal?.removeEventListener("abort", abort);
       };
       options.signal?.addEventListener("abort", abort, { once: true });
-      this.pending.set(id, { resolve, reject, cleanup });
+      this.pending.set(id, {
+        resolve: result => {diagnostic('rpc-reply'); resolve(result);},
+        reject: error => {diagnostic('rpc-error', error); reject(error);}, cleanup,
+      });
       try {
         this.write({ id, method, params });
       } catch (e) {
         cleanup();
         this.pending.delete(id);
+        diagnostic('rpc-write-failed', e as Error);
         reject(e);
       }
     });

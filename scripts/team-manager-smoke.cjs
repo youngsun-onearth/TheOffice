@@ -1,4 +1,4 @@
-const {_electron:electron}=require('playwright');
+const {_electron:electron}=require('./test-electron.cjs');
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 async function wait(page,predicate,ms=60000){for(let i=0;i<ms/50;i++){const s=await page.evaluate(()=>window.office.snapshot());if(predicate(s))return s;await page.waitForTimeout(50);}throw Error('manager UI timeout');}
 (async()=>{
@@ -27,14 +27,21 @@ if(m.method==='turn/interrupt'){const p=held.get(m.params.threadId);if(p){clearI
 send({id:m.id,result});});`,{mode:0o755});
  fs.writeFileSync(path.join(data,'office.json'),JSON.stringify({version:1,departments:[],members:[],archives:[],activities:[],officeProject:project,codexPath:stub}));
  const env={...process.env,PIXEL_OFFICE_DATA:data,PIXEL_OFFICE_DESKTOP_IPC:path.join(root,'unused-desktop.sock')};delete env.ELECTRON_RUN_AS_NODE;
- const app=await electron.launch({args:['.'],env});
+ const app=await electron.launch({executablePath:process.env.OFFICE_TEST_APP,args:process.env.OFFICE_TEST_APP?[]:['.'],env});
  try{
   const page=await app.firstWindow();await wait(page,s=>s.connection.models.length>0);
-  const setup=await page.evaluate(async project=>{const d=await window.office.createDepartment('팀장 조율 검증',project);const manager=await window.office.hire(d.id,'팀장','개발 팀장','test','project','manager');const a=await window.office.hire(d.id,'프론트','프론트엔드 개발자','test');const b=await window.office.hire(d.id,'백엔드','백엔드 개발자','test');return {d,manager,a,b};},project);
+  const setup=await page.evaluate(async project=>{const d=await window.office.createDepartment('팀장 조율 검증',project);const manager=await window.office.hire(d.id,'전략 담당','사업전략 담당','test');const a=await window.office.hire(d.id,'프론트','프론트엔드 개발자','test');const b=await window.office.hire(d.id,'백엔드','백엔드 개발자','test');return {d,manager,a,b};},project);
   await wait(page,s=>s.state.members.every(m=>!m.journey));
-  const raw='## 팀장 자유 양식 To-Do\n원문을 읽고 직접 배정\n- 목표: 화면 작업\n- 담당자: 미정\n- 선행 관계: 팀장 판단\n';fs.writeFileSync(path.join(project,'To-Do.md'),raw);
+  await page.getByRole('button',{name:'전략 담당 대화 열기',exact:true}).click();
+  await page.getByRole('button',{name:'팀장 자리로 임명',exact:true}).click();
+  const appointed=await wait(page,s=>s.state.members.find(m=>m.id===setup.manager.id)?.position==='manager');
+  assert.equal(appointed.state.members.find(m=>m.id===setup.manager.id).role,'사업전략 담당');
+  const raw='## 팀장 자유 양식 To-Do\n원문을 읽고 직접 배정\n- 목표: 화면 작업\n- 담당자: 미정\n- 선행 관계: 팀장 판단\n';const todo=await page.evaluate(async ({id,raw})=>window.office.saveDepartmentTodo(id,raw,null),{id:setup.d.id,raw});
   fs.writeFileSync(path.join(root,'plan'),JSON.stringify([{id:'A',title:'화면 업무',memberId:setup.a.id,prompt:'DO-A'},{id:'B',title:'서버 업무',memberId:setup.b.id,prompt:'DO-B'}]));
-  await page.getByRole('button',{name:'팀 업무·보고서',exact:true}).first().click();const dialog=page.getByRole('dialog',{name:'팀장 조율 검증 팀 업무',exact:true});
+  await page.getByRole('button',{name:'To-Do',exact:true}).click();
+  const todoDialog=page.getByRole('dialog',{name:'팀장 조율 검증 To-Do',exact:true});
+  await todoDialog.getByRole('button',{name:'팀장에게 전달',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'팀장 조율 검증 팀 업무',exact:true});
   assert.equal(await dialog.getByRole('button',{name:'팀 업무 시작',exact:true}).isEnabled(),true);
   await dialog.getByText('선택 설정',{exact:true}).click();
   assert.equal(await dialog.getByRole('checkbox',{name:'잔여 자본 자동 중지 사용'}).isChecked(),true);
@@ -51,14 +58,23 @@ send({id:m.id,result});});`,{mode:0o755});
   await wait(page,s=>s.state.teamRuns[0].tasks.some(t=>t.id==='C'&&t.status==='running'));
   const requests=fs.readFileSync(path.join(root,'requests'),'utf8').trim().split('\n').map(JSON.parse);
   assert.ok(requests.some(r=>r.thread===a.threadId&&r.prompt.startsWith('팀장 답변:')&&r.prompt.includes('기존 API 계약')));
-  assert.ok(requests.some(r=>r.prompt.includes('<todo_document>\n'+raw+'\n</todo_document>')));
+  const delivered=requests.find(r=>r.prompt.includes('<todo_document>\n'+raw+'\n</todo_document>'));
+  assert.equal(delivered.thread,state.state.members.find(m=>m.id===setup.manager.id).threadId);
+  assert.match(delivered.prompt,/<office_team_lead>[\s\S]+업무를 나누고/);
   fs.writeFileSync(path.join(root,'finish-'+a.threadId),'C 완료 보고');fs.writeFileSync(path.join(root,'finish-'+b.threadId),'B 완료 보고');
   state=await wait(page,s=>s.state.teamRuns[0].status==='completed'&&s.state.members.every(m=>!m.teamRunId));
-  assert.ok(state.state.members.every(m=>!m.workLogs?.length));assert.equal(fs.readFileSync(path.join(project,'To-Do.md'),'utf8'),raw);
+  assert.ok(state.state.members.every(m=>!m.workLogs?.length));assert.equal(fs.readFileSync(todo.path,'utf8'),raw);
   assert.match(fs.readFileSync(state.state.teamRuns[0].reportPath,'utf8'),/팀장 작성 업무보고서/);
   await page.getByRole('button',{name:'팀 업무·보고서',exact:true}).first().click();await dialog.getByText('팀 업무 보고서 보기',{exact:true}).click();
   await dialog.locator('.team-report').scrollIntoViewIfNeeded();await page.waitForTimeout(250);await page.screenshot({path:'.test-artifacts/team-manager-report.png'});
   await dialog.getByRole('button',{name:'팀 업무 닫기'}).click();
+  await page.getByRole('button',{name:'팀장실 팀 업무일지 열기',exact:true}).click();
+  const archive=page.getByRole('dialog',{name:'팀장 조율 검증 팀 업무일지',exact:true});
+  await archive.getByRole('heading',{name:'팀장 작성 업무보고서',exact:true}).waitFor();
+  assert.match(await archive.innerText(),/앱 전달 기록/);
+  await archive.locator('details').first().locator('summary').click();
+  assert.equal(await archive.locator('details').first().locator('pre').textContent(),state.state.teamRuns[0].request);
+  await archive.getByRole('button',{name:'팀 업무일지 닫기'}).click();
   fs.writeFileSync(path.join(root,'limit-mode'),'yes');fs.writeFileSync(path.join(root,'used'),'10');
   await page.getByRole('button',{name:'팀 업무·보고서',exact:true}).first().click();
   await dialog.getByRole('button',{name:'팀 업무 시작',exact:true}).click();

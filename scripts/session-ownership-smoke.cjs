@@ -1,4 +1,4 @@
-const { _electron:electron }=require('playwright');
+const { _electron:electron }=require('./test-electron.cjs');
 const net=require('node:net'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 (async()=>{
  const root=fs.mkdtempSync(path.join(process.cwd(),'.test-artifacts/ownership-ui-')),data=path.join(root,'data'),endpoint=path.join(root,'desktop.sock');fs.mkdirSync(data);

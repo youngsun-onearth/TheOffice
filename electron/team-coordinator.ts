@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { TEAM_USAGE_POLICY, TEAM_BUDGET_CHECK_MS, TEAM_USAGE_REFRESH_MS } from './team-usage-policy';
-import type { TeamRun, TeamTask, RoleProfile } from './types';
+import type { TeamRun, TeamTask } from './types';
 import { teamActive } from './team-protocol';
-import { MANAGER_TRANSPORT, TEAM_TASK_ATTEMPT_LIMIT, managerDirective, managerRoster, workerQuestion } from './team-directives';
+import { MANAGER_TRANSPORT, MANAGER_QA_POLICY, TEAM_LEAD_DUTIES, TEAM_TASK_ATTEMPT_LIMIT, managerDirective, managerRoster, workerQuestion } from './team-directives';
 
 export interface TeamHost {
-  result(id: string, text: string, attention: boolean): void;
+  result(id: string, text: string, attention: boolean,title?:string): void;
   remaining(): number | null;
   refresh(): Promise<void>;
   execute(id: string, prompt: string, internal: boolean, allowed: () => boolean): Promise<string>;
@@ -24,7 +24,7 @@ export class TeamCoordinator {
   private wake?: () => void;
   private timer?: NodeJS.Timeout;
   private finished = false;
-  constructor(readonly run: TeamRun, private host: TeamHost, private persona: RoleProfile) {}
+  constructor(readonly run: TeamRun, private host: TeamHost) {}
   private signal() { this.wake?.(); }
   private save() { this.host.persist(this.run); }
   private event(kind: string, text: string, task?: TeamTask, memberId?: string) {
@@ -117,7 +117,7 @@ export class TeamCoordinator {
         let firstAnswer = '';
         for (let delivery = 0; delivery < 2; delivery++) {
           const answer = await this.execute(this.run.managerId,
-            `[팀장 업무 조율]\n${MANAGER_TRANSPORT}\n\n최신 팀장 인재상:\n${this.persona.text}\n\n${TEAM_USAGE_POLICY}\n\n현재 팀원:\n${managerRoster(this.run)}\n\n현재 배정과 상태:\n${JSON.stringify(this.run.tasks)}\n\n이전 팀 업무보고서:\n${this.run.managerReport || '아직 없음'}\n\n이번 전달:\n${context}`, true);
+            `[팀장 업무 조율]\n<office_team_lead>\n${TEAM_LEAD_DUTIES}\n${MANAGER_TRANSPORT}\n</office_team_lead>\n\n${MANAGER_QA_POLICY}\n\n${TEAM_USAGE_POLICY}\n\n현재 부서 전용 To-Do 경로:\n${this.run.todoPath || "과거 기록에 경로 없음 · 전달된 원문만 사용"}\n\n현재 팀원:\n${managerRoster(this.run)}\n\n현재 배정과 상태:\n${JSON.stringify(this.run.tasks)}\n\n이전 팀 업무보고서:\n${this.run.managerReport || '아직 없음'}\n\n이번 전달:\n${context}`, true);
           if (!delivery) firstAnswer = answer;
           if (!teamActive(this.run)) return firstAnswer;
           this.event('팀장 답변·보고서', answer, visitor?.task, this.run.managerId);
@@ -188,7 +188,7 @@ export class TeamCoordinator {
       }
     } finally {
       if (!teamActive(this.run) && ['running','questioning','reporting'].includes(task.status)) task.status = 'interrupted';
-      this.host.result(assignee, task.reason || task.report || this.run.reason || '팀 업무가 중단되었습니다.', task.status !== 'completed');
+      this.host.result(assignee, task.reason || task.report || this.run.reason || '팀 업무가 중단되었습니다.', task.status !== 'completed',task.title);
       this.save();
     }
   }

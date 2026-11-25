@@ -1,6 +1,11 @@
 import { contextBridge, ipcRenderer } from "electron";
 const methods = [
   "snapshot",
+  "view",
+  "watchConversation",
+  "unwatchConversation",
+  "readConversation",
+  "readHandoff",
   "folder",
   "chooseHandoff",
   "setChatSize",
@@ -10,9 +15,17 @@ const methods = [
   "deleteDepartment",
   "setDepartmentNote",
   "setErinNote",
+  "setSharedNote",
+  "hireLoungeGuard",
+  "setLoungeGuardLocation",
+  "acknowledgeLoungeCompletions",
+  "setComposerHeight",
+  "setDeskBlockNames",
   "setOwnerAppearance",
   "setOwnerLocation",
   "hire",
+  "appointManager",
+  "setManagerRole",
   "setModel",
   "setReasoningEffort",
   "setAccess",
@@ -24,9 +37,15 @@ const methods = [
   "readWorkLog",
   "acknowledgeWorkResults",
   "readDepartmentTodo",
+  "readDepartmentGuidelines",
+  "saveDepartmentGuidelines",
+  "readAccountantGuidelines",
+  "saveAccountantGuidelines",
   "roleProfiles",
   "startTeam",
   "stopTeam",
+  "startVenture",
+  "stopVenture",
   "instructTeam",
   "saveRoleProfile",
   "saveDepartmentTodo",
@@ -55,11 +74,15 @@ const api = Object.fromEntries(
     },
   ]),
 );
+function subscribe(channel: string, callback: (value: unknown) => void) {
+  const listener = (_event: unknown, value: unknown) => callback(value);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
 contextBridge.exposeInMainWorld("office", {
   ...api,
-  subscribe: (callback: (value: unknown) => void) => {
-    const listener = (_event: unknown, value: unknown) => callback(value);
-    ipcRenderer.on("office:changed", listener);
-    return () => ipcRenderer.removeListener("office:changed", listener);
-  },
+  subscribe: (callback: (value: unknown) => void) => subscribe("office:view-changed", callback),
+  subscribeProgress: (callback: (value: unknown) => void) => subscribe("office:progress", callback),
+  subscribeUsage: (callback: (value: unknown) => void) => subscribe("office:usage", callback),
+  subscribeConversation: (callback: (value: unknown) => void) => subscribe("office:conversation", callback),
 });

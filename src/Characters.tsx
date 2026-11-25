@@ -1,28 +1,28 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useId, useState } from "react";
 import type { WorkFacing } from "../electron/layout";
 import type { Appearance } from "./api";
 import { appearanceFor, castNames } from "../electron/appearance";
 import { castCharacter } from "../electron/cast";
-import atlas1 from "../assets/characters/office-cast-1.png";
-import atlas2 from "../assets/characters/office-cast-2.png";
-import atlas3 from "../assets/characters/office-cast-3.png";
-import atlas4 from "../assets/characters/office-cast-4.png";
-import atlas5 from "../assets/characters/office-cast-5.png";
-import atlas0 from "../assets/characters/office-cast-atlas.png";
-import working0 from "../assets/characters/office-working-0.png";
-import working1 from "../assets/characters/office-working-1.png";
-import working2 from "../assets/characters/office-working-2.png";
-import working3 from "../assets/characters/office-working-3.png";
-import working4 from "../assets/characters/office-working-4.png";
-import working5 from "../assets/characters/office-working-5.png";
-import working6 from "../assets/characters/office-working-6.png";
+import atlas1 from "../assets/characters/runtime/office-cast-1.webp";
+import atlas2 from "../assets/characters/runtime/office-cast-2.webp";
+import atlas3 from "../assets/characters/runtime/office-cast-3.webp";
+import atlas4 from "../assets/characters/runtime/office-cast-4.webp";
+import atlas5 from "../assets/characters/runtime/office-cast-5.webp";
+import atlas0 from "../assets/characters/runtime/office-cast-atlas.webp";
+import working0 from "../assets/characters/runtime/office-working-0.webp";
+import working1 from "../assets/characters/runtime/office-working-1.webp";
+import working2 from "../assets/characters/runtime/office-working-2.webp";
+import working3 from "../assets/characters/runtime/office-working-3.webp";
+import working4 from "../assets/characters/runtime/office-working-4.webp";
+import working5 from "../assets/characters/runtime/office-working-5.webp";
+import working6 from "../assets/characters/runtime/office-working-6.webp";
 import workingBounds from "../assets/characters/working-bounds.json";
 import standingBounds from "../assets/characters/standing-bounds.json";
 const workingAtlases = [working0, working1, working2, working3, working4, working5, working6];
 const atlases = [atlas0, atlas1, atlas2, atlas3, atlas4, atlas5];
 export const PERSON_WIDTH = 74,
   PERSON_HEIGHT = 94;
-export function PixelPerson({
+export const PixelPerson = memo(function PixelPerson({
   color = 0,
   appearance,
   working = false,
@@ -32,6 +32,7 @@ export function PixelPerson({
   carrying = false,
   direction = 1,
   seated = false,
+  cushionSeat = false,
   facing = "back",
   waiting = false,
 }: {
@@ -44,6 +45,7 @@ export function PixelPerson({
   carrying?: boolean;
   direction?: number;
   seated?: boolean;
+  cushionSeat?: boolean;
   facing?: WorkFacing;
   waiting?: boolean;
 }) {
@@ -68,7 +70,7 @@ export function PixelPerson({
       ? [1, 0, 2, 0][beat % 4]
       : 0;
   if (seated)
-    return <SeatedPerson appearance={a} working={working} waiting={waiting} facing={facing} />;
+    return <SeatedPerson appearance={a} working={working} waiting={waiting} facing={facing} cushionSeat={cushionSeat} />;
   const meta = standingBounds[character.sheet];
   const frames = meta.columns[column];
   const box = frames[row];
@@ -175,7 +177,8 @@ export function PixelPerson({
       )}
     </g>
   );
-}
+});
+
 export function Avatar({
   color = 0,
   appearance,
@@ -224,10 +227,11 @@ export function CharacterPreview({ appearance }: { appearance: Appearance }) {
   );
 }
 
-function SeatedPerson({ appearance, working, waiting, facing }: {
-  appearance: Appearance; working: boolean; waiting?: boolean; facing: WorkFacing;
+function SeatedPerson({ appearance, working, waiting, facing, cushionSeat }: {
+  appearance: Appearance; working: boolean; waiting?: boolean; facing: WorkFacing; cushionSeat:boolean;
 }) {
   const c = castCharacter(appearance);
+  const cushionMask=useId();
   const [frame, setFrame] = useState(0);
   useEffect(() => {
     setFrame(0);
@@ -255,6 +259,17 @@ function SeatedPerson({ appearance, working, waiting, facing }: {
       <image href={workingAtlases[sheet]} width={meta.width} height={meta.height} preserveAspectRatio="none" style={{ imageRendering: "pixelated" }} />
     </svg>
   );
+  if(cushionSeat){
+    // Cropping in each frame's own coordinates keeps the seated torso and
+    // bent legs while leaving the office chair and casters off the cushions.
+    const points=[[0,0],[1,0],[1,1],[.61,1],[.61,.79],[.35,.76],[.24,.69],[.19,.52],[0,.46]]
+      .map(([x,y])=>[box[0]+(facing==='right'?x:1-x)*box[2],box[1]+y*box[3]].join(',')).join(' ');
+    return <svg x={(PERSON_WIDTH-width)/2} y={PERSON_HEIGHT-height} width={width} height={height} viewBox={box.join(' ')} overflow="hidden">
+      <defs><clipPath id={cushionMask} clipPathUnits="userSpaceOnUse"><polygon points={points}/></clipPath></defs>
+      <image href={workingAtlases[sheet]} width={meta.width} height={meta.height} clipPath={`url(#${cushionMask})`}
+        preserveAspectRatio="none" style={{imageRendering:'pixelated'}}/>
+    </svg>;
+  }
   return (
     <g className={`seated-person facing-${facing} ${working ? "focused-work" : ""} ${waiting ? "waiting-progress" : ""}`}
       data-facing={facing} data-character={c.name} data-frame={frame} data-sprite-sheet={sheet} role="img"

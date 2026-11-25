@@ -1,4 +1,4 @@
-const {_electron:electron}=require('playwright'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
+const {_electron:electron}=require('./test-electron.cjs'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 async function stateWhen(page,predicate){for(let i=0;i<600;i++){const s=await page.evaluate(()=>window.office.snapshot());if(predicate(s))return s;await page.waitForTimeout(50);}throw Error('handoff state timeout');}
 (async()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'office-handoff-ui-')),data=path.join(root,'data'),project=path.join(root,'product'),officeProject=path.join(root,'Office'),stub=path.join(root,'codex-stub');for(const d of [data,project,officeProject,path.join(data,'handoffs')])fs.mkdirSync(d,{recursive:true});

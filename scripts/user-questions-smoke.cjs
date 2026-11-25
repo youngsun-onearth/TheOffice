@@ -1,4 +1,4 @@
-const {_electron:electron}=require('playwright'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+const {_electron:electron}=require('./test-electron.cjs'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 async function wait(page,fn){for(let i=0;i<1200;i++){const s=await page.evaluate(()=>window.office.snapshot());if(fn(s))return s;await page.waitForTimeout(50);}throw Error('user question UI timeout');}
 (async()=>{
  const root=fs.mkdtempSync(path.join(process.cwd(),'.test-artifacts/user-question-ui-')),data=path.join(root,'data'),project=path.join(root,'project'),stub=path.join(root,'codex-stub');fs.mkdirSync(data);fs.mkdirSync(project);

@@ -1,10 +1,15 @@
+import { useConversation } from "./conversation";
 import Workspace, { WorkspaceWindow, WorkspaceControls, WindowMoveHandle } from "./Workspace";
 import { departmentWorkCounts } from "../electron/work-results";
+import { officeBuildingFloors } from "../electron/office-floors";
+import OfficeBuilding from "./OfficeBuilding";
 import UserQuestions from "./UserQuestions";
 import Attachments from "./Attachments";
 import type { Attachment } from "./api";
 import {
+  memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -50,6 +55,9 @@ import {
   StickyNote,
   BriefcaseBusiness,
   Trash2,
+  History,
+  Coffee,
+  PanelsTopLeft,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -74,18 +82,45 @@ import TeamWork from "./TeamWork";
 import RoleProfiles from "./RoleProfiles";
 import type { RoleProfile } from "./api";
 import DepartmentTodo from "./DepartmentTodo";
+import DepartmentGuidelines from './DepartmentGuidelines';
 import DepartmentNotes from "./DepartmentNotes";
 import WorkProgress, { useWorkClock } from "./WorkProgress";
 import { workHealth, workElapsed } from "../electron/progress";
 import WorkJournal from "./WorkJournal";
+import TeamJournal from './TeamJournal';
+import MemberWorkHistory from './MemberWorkHistory';
 import ResizableChat from "./ResizableChat";
+import ResizablePrompt from './ResizablePrompt';
+import {availableForMeeting,dismissMeeting,meetingOwner,summonMeeting,type Meeting,type MeetingVenue} from '../electron/meetings';
+import type {Point} from '../electron/layout';
+import CompanyLounge from './CompanyLounge';
+import SharedNote from './SharedNote';
+import DeskBlockEditor from './DeskBlockEditor';
+import type {DeskBlockId} from '../electron/desk-blocks';
 import { positionLabel } from "../electron/positions";
 import ReasoningSelect from "./ReasoningSelect";
 import { resolveReasoning } from "../electron/reasoning";
+import {VentureCabinet, VentureRun, VentureSetup} from './VentureMeeting';
+import {isActiveVenture, VENTURE_HQ, VENTURE_NAME} from '../electron/venture-types';
 
 const busy = (m: Member) =>
-  !!m.externalSession || !!m.journey || !["idle", "error"].includes(m.status);
+  !!m.externalSession || !!m.ventureMeetingId || !!m.journey || !["idle", "error"].includes(m.status);
 const handoffOf = (m: Member) => m.handoff || m.previousHandoff;
+function useHandoffText(memberId?: string, handoff?: Handoff) {
+  const key = memberId && handoff && JSON.stringify([memberId, handoff.path, handoff.at]);
+  const [loaded, setLoaded] = useState<{ key: string; text: string }>();
+  useEffect(() => {
+    if (!key || !memberId) return;
+    let live = true;
+    void api.readHandoff(memberId).then(document => {
+      if (live) setLoaded({ key, text: document.text });
+    }).catch((error: Error) => {
+      if (live) setLoaded({ key, text: error.message });
+    });
+    return () => { live = false; };
+  }, [key, memberId]);
+  return key ? (loaded?.key === key ? loaded.text : undefined) : handoff?.text;
+}
 const time = (at: number) =>
   new Date(at).toLocaleTimeString("ko-KR", {
     hour: "2-digit",
@@ -184,7 +219,7 @@ function Modal({
   );
 }
 
-function MessageView({ message }: { message: Message }) {
+const MessageView = memo(function MessageView({ message }: { message: Message }) {
   if (message.role === "system")
     return (
       <div className="system-message">
@@ -242,17 +277,23 @@ function MessageView({ message }: { message: Message }) {
       </div>
     </div>
   );
-}
+});
 
 export default function App() {
-  const workNow = useWorkClock();
   const [snapshot, setSnapshot] = useState<Snapshot>();
+  const workNow = useWorkClock(!!snapshot?.state.members.some(member => member.progress));
+  const [sharedNoteOpen,setSharedNoteOpen]=useState(false);
+  const [deskBlockEditor,setDeskBlockEditor]=useState<{departmentId:string;blockId?:DeskBlockId}>();
   const [questionsOpen,setQuestionsOpen]=useState(false);
   const waitingQuestionId=snapshot?.questions?.find(q=>q.status==='waiting')?.id;
   useEffect(()=>{if(waitingQuestionId)setQuestionsOpen(true);},[waitingQuestionId]);
   const [teamDepartmentId,setTeamDepartmentId] = useState<string>();
   const [todoDepartmentId, setTodoDepartmentId] = useState<string>();
+  const [guidelinesDepartmentId,setGuidelinesDepartmentId] = useState<string>();
+  const [accountantGuidelinesOpen,setAccountantGuidelinesOpen]=useState(false);
+  const [historyMemberId,setHistoryMemberId]=useState<string>();
   const [journalOpen, setJournalOpen] = useState(false);
+  const [teamJournalDepartmentId,setTeamJournalDepartmentId] = useState<string>();
   const [departmentId, setDepartmentId] = useState<string>();
   const [selectedId, setSelectedId] = useState<string>();
   const [erinMemoOpen, setErinMemoOpen] = useState(false);
@@ -260,7 +301,7 @@ export default function App() {
   const [memoDepartmentId, setMemoDepartmentId] = useState<string>();
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [queueEdit, setQueueEdit] = useState<{memberId:string;id:string;text:string}>();
-  const [tab, setTab] = useState<"office" | "members" | "handoffs">("office");
+  const [tab, setTab] = useState<"office" | "members" | "handoffs" | "lounge" | "building">("office");
   const [modal, setModal] = useState<
     | "department"
     | "editDepartment"
@@ -275,10 +316,13 @@ export default function App() {
   const [confirmHandoffDelete, setConfirmHandoffDelete] = useState(false);
   const [toast, setToast] = useState<string>();
   const [zoom, setZoom] = useState(100);
+  const [fitWindowsRequest,setFitWindowsRequest]=useState(0);
   const [sideFocus, setSideFocus] = useState(0);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [draftAttachments,setDraftAttachments]=useState<Record<string,Attachment[]>>({});
-  const [attaching,setAttaching]=useState(false),[sending,setSending]=useState(false);
+  const [attaching,setAttaching]=useState(false);
+  const [sendingMembers,setSendingMembers]=useState<string[]>([]);
+  const sendingRequests=useRef(new Set<string>());
   const attachmentInputRef=useRef<HTMLInputElement>(null);
   const uploadBusy=useRef(false);
   const [formBusy, setFormBusy] = useState(false);
@@ -287,6 +331,7 @@ export default function App() {
   const [profiles,setProfiles] = useState<RoleProfile[]>([]);
   const [roleProfileId,setRoleProfileId] = useState<string>();
   const [profileEditor,setProfileEditor] = useState<{id?:string}>();
+  const [managerRoleDraft, setManagerRoleDraft] = useState<{ memberId: string; role: string; profileId?: string }>();
   const [role, setRole] = useState("풀스택 개발자");
   const [model, setModel] = useState("");
   const [reasoningEffort, setReasoningEffort] = useState<string>();
@@ -294,6 +339,7 @@ export default function App() {
   const [position, setPosition] = useState<Position>("developer");
   const [hireSeat, setHireSeat] = useState<number>();
   const [hireHandoff, setHireHandoff] = useState<Handoff>();
+  const [savedHireMemberId, setSavedHireMemberId] = useState<string>();
   const [appearance, setAppearance] = useState<Appearance>(() =>
     randomAppearance(),
   );
@@ -312,19 +358,48 @@ export default function App() {
       );
       return;
     }
-    let live = true;
-    const off = api.subscribe((value) => {
-      if (live) setSnapshot(value);
+    let live = true, receivedView = false;
+    let latestUsage: Snapshot['usage'] | undefined;
+    const pendingProgress = new Map<string, Member['progress']>();
+    function applyProgress(current: Snapshot, updates: ReadonlyMap<string, Member['progress']>) {
+      return {
+        ...current,
+        state: {
+          ...current.state,
+          members: current.state.members.map(member => updates.has(member.id)
+            ? { ...member, progress: updates.get(member.id) }
+            : member),
+        },
+      };
+    }
+    const off = api.subscribe(value => {
+      if (!live) return;
+      receivedView = true;
+      pendingProgress.clear();
+      setSnapshot(value);
     });
-    void api
-      .snapshot()
-      .then((value) => {
-        if (live) setSnapshot(value);
-      })
-      .catch((e) => setToast(e.message));
+    const offUsage = api.subscribeUsage(usage => {
+      latestUsage = usage;
+      if (live) setSnapshot(current => current && { ...current, usage });
+    });
+    const offProgress = api.subscribeProgress(progress => {
+      if (!live) return;
+      const updates = new Map(progress.map(item => [item.id, item.progress]));
+      if (!receivedView) for (const [id, value] of updates) pendingProgress.set(id, value);
+      setSnapshot(current => current && applyProgress(current, updates));
+    });
+    void api.view().then(value => {
+      if (!live || receivedView) return;
+      receivedView = true;
+      if (latestUsage) value = { ...value, usage: latestUsage };
+      setSnapshot(pendingProgress.size ? applyProgress(value, pendingProgress) : value);
+      pendingProgress.clear();
+    }).catch(e => { if (live) setToast(e.message); });
     return () => {
       live = false;
       off();
+      offUsage();
+      offProgress();
     };
   }, []);
   useEffect(() => {
@@ -337,16 +412,68 @@ export default function App() {
   const departments = state?.departments || [];
   const department =
     departments.find((d) => d.id === departmentId) || departments[0];
-  const members =
-    state?.members.filter(
-      (m) => m.departmentId === department?.id || m.companion || m.position === "accountant",
-    ) || [];
+  const membersInOffice = (id?: string) => (state?.members || []).filter(
+    member => member.departmentId === id || member.companion || member.position === 'accountant',
+  );
+  const members = membersInOffice(department?.id);
+  const floors = officeBuildingFloors(departments);
+  const departmentFloor = department && floors.find(floor => floor.department?.id === department.id);
+  const countsByDepartment = new Map(departments.map(item => [item.id, departmentWorkCounts(membersInOffice(item.id))]));
+  const showWorkspace = tab !== 'lounge' && tab !== 'building';
+  const [ordinaryMeeting,setMeeting]=useState<Meeting>();
+  const [ventureScene,setVentureScene]=useState<Meeting>();
+  const [ventureSetup,setVentureSetup]=useState<string>();
+  const [ventureRunId,setVentureRunId]=useState<string>();
+  const [ventureCabinet,setVentureCabinet]=useState<{initialId?:string}>();
+  const ventures=state?.ventureMeetings || [];
+  const activeVenture=ventures.find(isActiveVenture);
+  const selectedVenture=ventures.find(item=>item.id===ventureRunId);
+  const headquarters=floors.at(-1)?.department;
+  const meeting=ventureScene || ordinaryMeeting;
+  useEffect(()=>{
+    if(!snapshot)return;
+    setMeeting(current=>{
+      if(!current)return current;
+      const available=new Set(availableForMeeting(snapshot,sendingMembers).map(m=>m.id));
+      if(current.venue==='focus'&&!snapshot.state.departments.some(d=>d.id===current.departmentId))return undefined;
+      const attendees=current.attendees.filter(a=>a.id===meetingOwner||available.has(a.id));
+      return attendees.length===current.attendees.length?current:{...current,attendees};
+    });
+  },[snapshot,sendingMembers]);
+  useEffect(()=>{
+    if(ordinaryMeeting?.endedAt===undefined)return;
+    const timer=setTimeout(()=>setMeeting(undefined),Math.max(0,ordinaryMeeting.endedAt+ordinaryMeeting.duration-Date.now()));
+    return ()=>clearTimeout(timer);
+  },[ordinaryMeeting]);
+  useEffect(()=>{
+    setVentureScene(current=>{
+      if(!activeVenture || !snapshot) return current && current.endedAt===undefined ? dismissMeeting(current) : current;
+      if(current?.ventureId===activeVenture.id)return current;
+      const room=snapshot.state.departments.find(item=>item.id===activeVenture.departmentId);
+      const memberIds=[activeVenture.facilitator.id,...activeVenture.members.map(person=>person.id)];
+      return summonMeeting(snapshot,memberIds.length>13?'company':'focus',room,room?.owner.location,[],new Map(),{id:activeVenture.id,memberIds});
+    });
+  },[snapshot,activeVenture]);
+  useEffect(()=>{
+    if(ventureScene?.endedAt===undefined)return;
+    const timer=setTimeout(()=>setVentureScene(current=>current===ventureScene?undefined:current),
+      Math.max(0,ventureScene.endedAt+ventureScene.duration-Date.now()));
+    return ()=>clearTimeout(timer);
+  },[ventureScene]);
+  const toggleMeeting=(venue:MeetingVenue,origin?:Point,origins?:ReadonlyMap<string,Point>)=>{
+    if(activeVenture){setVentureRunId(activeVenture.id);return;}
+    if(meeting?.ventureId){setVentureRunId(meeting.ventureId);return;}
+    if(meeting){if(meeting.endedAt===undefined)setMeeting(dismissMeeting(meeting));return;}
+    if(snapshot)setMeeting(summonMeeting(snapshot,venue,department,origin,sendingMembers,origins));
+  };
   const developers = members.filter((m) => m.position === "developer");
   const manager = members.find((m) => m.position === "manager");
   const accountant = members.find((m) => m.position === "accountant");
   const allMembers = [...(state?.members || []), ...(state?.archives || [])];
   const documentMember = allMembers.find(m => m.id === documentMemberId);
   const documentHandoff = documentMember && handoffOf(documentMember);
+  const documentText = useHandoffText(documentMember?.id, documentHandoff);
+  const hireDocumentText = useHandoffText(hireHandoff ? savedHireMemberId : undefined, hireHandoff);
   const documentBusy = !!documentHandoff && (state?.members || []).some(m =>
     [m.handoff?.path, m.previousHandoff?.path].includes(documentHandoff.path) && busy(m));
   const openHandoffDocument = (m: Member) => {
@@ -354,6 +481,9 @@ export default function App() {
     setConfirmHandoffDelete(false);
   };
   const selected = allMembers.find((m) => m.id === selectedId);
+  const { messages: selectedMessages, ready: conversationReady } = useConversation(selected?.id);
+  const transcript = useMemo(() => selectedMessages.map(message => <MessageView key={message.id} message={message}/>), [selectedMessages]);
+  const sending = !!selected && sendingMembers.includes(selected.id);
   const archived = !!selected?.archivedAt;
   useEffect(() => {
     if (!selectedId) return;
@@ -386,7 +516,7 @@ export default function App() {
   useEffect(() => {
     if (stickToBottom.current && scrollRef.current)
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [selected?.messages.length, selected?.messages.at(-1)?.text, selectedId]);
+  }, [selectedMessages.length, selectedMessages.at(-1)?.text, selectedId]);
   const perform = async <T,>(
     action: () => Promise<T>,
   ): Promise<T | undefined> => {
@@ -403,6 +533,10 @@ export default function App() {
     setMemoDepartmentId(undefined);
     setTab("office");
     setZoom(100);
+    document.querySelector(".main-area")?.scrollTo(0, 0);
+  };
+  const openCommonPage = (page: 'building' | 'lounge') => {
+    setTab(page);
     document.querySelector(".main-area")?.scrollTo(0, 0);
   };
   const showDepartment = (edit = false) => {
@@ -429,19 +563,13 @@ export default function App() {
       return;
     }
     setAppearance(randomAppearance());
-    setRoleProfileId(target === "developer" ? "fullstack" : target === "manager" ? "manager" : undefined);
+    setRoleProfileId(target === "developer" ? "fullstack" : undefined);
     void api.roleProfiles().then(setProfiles).catch(e=>setToast(e.message));
     setPosition(target);
     setHireSeat(seat);
     setHireHandoff(undefined);
     setName("");
-    setRole(
-      target === "manager"
-        ? "개발 팀장"
-        : target === "accountant"
-          ? "경리 · 리셉션"
-          : "풀스택 개발자",
-    );
+    setRole(target === "manager" ? "" : target === "accountant" ? "경리 · 리셉션" : "풀스택 개발자");
     setAccess("project");
     const initialModel = connection.models.find((m) => m.isDefault) || connection.models[0];
     setModel(initialModel?.model || "");
@@ -498,10 +626,10 @@ export default function App() {
     finally {uploadBusy.current=false;setAttaching(false);}
   };
   const send = async () => {
-    if (!selected || archived || sending || uploadBusy.current) return;
+    if (!selected || archived || sendingRequests.current.has(selected.id) || uploadBusy.current) return;
     const memberId=selected.id,text=drafts[memberId] || '',attachments=draftAttachments[memberId] || [];
     if (!text.trim() && !attachments.length) return;
-    setSending(true);
+    sendingRequests.current.add(memberId);setSendingMembers([...sendingRequests.current]);
     try {
       if (busy(selected)) await api.queueMessage(memberId,text,undefined,attachments.map(a=>a.id));
       else await api.send(memberId,text,attachments.map(a=>a.id));
@@ -509,7 +637,7 @@ export default function App() {
       setDraftAttachments(prev=>({...prev,[memberId]:[]}));
       stickToBottom.current=true;
     } catch(e) {setToast((e as Error).message);}
-    finally {setSending(false);}
+    finally {sendingRequests.current.delete(memberId);setSendingMembers([...sendingRequests.current]);}
   };
   const working = (state?.members || []).filter((m) =>
     ["working", "handoff", "onboarding"].includes(m.status),
@@ -551,9 +679,12 @@ export default function App() {
           <span className="titlebar-divider" />
           <span className="muted">나의 개발 사무실</span>
         </div>
+        <div className="titlebar-actions">
+          {showWorkspace&&<button className="fit-windows-button" onClick={()=>setFitWindowsRequest(value=>value+1)} title="현재 앱 창 크기에 맞춰 사무실·대화·메모 창의 위치와 크기를 정리합니다." aria-label="창 자동 정리"><PanelsTopLeft size={14}/><span>창 자동 정리</span></button>}
         <div className="local-label">
           <span />
           LOCAL WORKSPACE
+        </div>
         </div>
       </header>
       <div className="app-body">
@@ -579,8 +710,11 @@ export default function App() {
           </div>
           <div className="nav-section">
             <span className="nav-heading">WORKSPACE</span>
+            <button className={`nav-item ${tab === 'building' ? 'active' : ''}`} aria-current={tab === 'building' ? 'page' : undefined} onClick={() => openCommonPage('building')}>
+              <Building2 size={17}/>건물 전체
+            </button>
             <button
-              className="nav-item active"
+              className={`nav-item ${tab==='office'||tab==='members'?'active':''}`}
               onClick={() => {
                 setTab("office");
                 setSelectedId(undefined);
@@ -589,7 +723,9 @@ export default function App() {
               <LayoutGrid size={17} />
               사무실<span className="nav-count">{departments.length}</span>
             </button>
-            <button className="nav-item" onClick={() => setTab("handoffs")}>
+            <button className={`nav-item ${tab==='lounge'?'active':''}`} onClick={()=>openCommonPage('lounge')}><Coffee size={17}/>회사 라운지</button>
+            <button className="nav-item shared-note-nav" onClick={()=>setSharedNoteOpen(true)} aria-label="통합 메모 열기"><StickyNote size={14}/>통합 메모{state?.sharedNote?.text&&<i/>}</button>
+            <button className={`nav-item ${tab==='handoffs'?'active':''}`} onClick={() => setTab("handoffs")}>
               <BookOpen size={17} />
               인수인계 보관함
               <span className="nav-count plain">
@@ -614,11 +750,11 @@ export default function App() {
               </div>
             ) : (
               departments.map((d) => {
-                const counts = departmentWorkCounts((state?.members || []).filter(m => m.departmentId === d.id || m.companion || m.position === 'accountant'));
+                const counts = countsByDepartment.get(d.id)!;
                 return (
                 <button
                   key={d.id}
-                  className={`department-item ${department?.id === d.id ? "selected" : ""}`}
+                  className={`department-item ${showWorkspace&&department?.id === d.id ? "selected" : ""}`}
                   onClick={() => openDepartment(d)}
                 >
                   <span
@@ -646,6 +782,12 @@ export default function App() {
             </button>
           </div>
           <div className="sidebar-spacer" />
+          {activeVenture && <button className="nav-item" onClick={()=>setVentureRunId(activeVenture.id)}>
+            <Sparkles size={16}/>{VENTURE_NAME} 진행 보기
+          </button>}
+          {!headquarters && <button className="nav-item" onClick={()=>setVentureCabinet({})}>
+            <BriefcaseBusiness size={16}/>{VENTURE_HQ} 캐비닛
+          </button>}
           <WeeklyCapital
             usage={snapshot?.usage}
             bucketId={budgetId}
@@ -693,9 +835,28 @@ export default function App() {
         {department && teamDepartmentId === department.id && snapshot && <TeamWork department={department} manager={manager} runs={(state?.teamRuns||[]).filter(r=>r.departmentId===department.id)} usage={snapshot.usage} onClose={()=>setTeamDepartmentId(undefined)} />}
         {profileEditor && <RoleProfiles initialId={profileEditor.id} onClose={()=>{setProfileEditor(undefined);void api.roleProfiles().then(setProfiles).catch(e=>setToast(e.message));}} />}
         {department && todoDepartmentId === department.id && <DepartmentTodo key={department.id} department={department} manager={manager} onTeamWork={()=>{setTodoDepartmentId(undefined);setTeamDepartmentId(department.id);}} onClose={()=>setTodoDepartmentId(undefined)} />}
+        {department && guidelinesDepartmentId === department.id && <DepartmentGuidelines key={department.id} department={department} onClose={()=>setGuidelinesDepartmentId(undefined)}/>}
+        {accountantGuidelinesOpen&&<DepartmentGuidelines accountant onClose={()=>setAccountantGuidelinesOpen(false)}/>}
+        {allMembers.find(m=>m.id===historyMemberId)&&<MemberWorkHistory key={historyMemberId} member={allMembers.find(m=>m.id===historyMemberId)!} messages={historyMemberId === selected?.id ? selectedMessages : undefined} runs={state?.teamRuns||[]} onClose={()=>setHistoryMemberId(undefined)}/>}
+        {sharedNoteOpen&&<SharedNote note={state?.sharedNote} onClose={()=>setSharedNoteOpen(false)}/>}
+        {department&&deskBlockEditor?.departmentId===department.id&&<DeskBlockEditor key={department.id} department={department} initialBlock={deskBlockEditor.blockId} onClose={()=>setDeskBlockEditor(undefined)}/>}
         {journalOpen && department && <WorkJournal key={department.id} department={department} members={allMembers.filter(m=>m.departmentId===department.id || m.companion || m.position==='accountant')} onClose={()=>setJournalOpen(false)} />}
+        {department&&teamJournalDepartmentId===department.id&&<TeamJournal key={department.id} department={department} runs={state?.teamRuns||[]} onClose={()=>setTeamJournalDepartmentId(undefined)}/>}
+        {snapshot&&ventureSetup&&<VentureSetup key={ventureSetup} snapshot={snapshot} departmentId={ventureSetup}
+          lastMeeting={ventures.at(-1)} onClose={()=>setVentureSetup(undefined)}
+          onView={id=>{setVentureSetup(undefined);setVentureRunId(id);}}
+          onStarted={(id,count)=>{setVentureSetup(undefined);setVentureRunId(id);if(count>13)setTab('lounge');}}/>}
+        {selectedVenture&&<VentureRun key={selectedVenture.id} meeting={selectedVenture} onClose={()=>setVentureRunId(undefined)}
+          onCabinet={()=>{setVentureRunId(undefined);setVentureCabinet({initialId:selectedVenture.id});}}/>}
+        {ventureCabinet&&<VentureCabinet meetings={ventures} initialId={ventureCabinet.initialId} onClose={()=>setVentureCabinet(undefined)}/>}
         <main className="main-area">
-          <Workspace layout={state?.workspaceLayout} sideFocus={sideFocus} sideKey={erinMemoOpen ? "erin-note" : memoDepartmentId || selected?.id}
+          {tab === 'building' && <OfficeBuilding floors={floors} members={state?.members || []} guard={state?.loungeGuard} onOpen={floor => {
+            if (floor.department) openDepartment(floor.department);
+            else if (floor.kind === 'lounge') openCommonPage('lounge');
+            else if (floor.kind === 'venture') setVentureCabinet({});
+          }}/>}
+          {tab==='lounge'&&state&&<CompanyLounge meeting={meeting} onMeeting={()=>toggleMeeting('company')} state={state} onNote={()=>setSharedNoteOpen(true)}/>}
+          {showWorkspace&&<Workspace layout={state?.workspaceLayout} fitRequest={fitWindowsRequest} sideFocus={sideFocus} sideKey={erinMemoOpen ? "erin-note" : memoDepartmentId || selected?.id}
             onChange={layout => void perform(() => api.setWorkspaceLayout(layout))}
             sideWidth={selected ? 480 : 300} sideSize={selected?.chatSize}>
             <WorkspaceWindow kind="office" label="사무실">
@@ -740,7 +901,7 @@ export default function App() {
                 {tab === "office" && (
                   <>
                     <div className="floor-meta">
-                      <span className="floor-chip">2F</span>
+                      {departmentFloor && <span className="floor-chip">{departmentFloor.number}F</span>}
                       <span>{department?.name || "당신의 첫 번째 사무실"}</span>
                       <span className="floor-occupancy">
                         {developers.length} / 11 DESKS ·{" "}
@@ -758,6 +919,10 @@ export default function App() {
                         );
                         setModal("character");
                       }}
+                      meeting={meeting}
+                      onMeeting={(origin,origins)=>toggleMeeting('focus',origin,origins)}
+                      onVenture={()=>{if(activeVenture)setVentureRunId(activeVenture.id);else if(department)setVentureSetup(department.id);}}
+                      onVentureCabinet={department&&headquarters?.id===department.id?()=>setVentureCabinet({}):undefined}
                       members={members}
                       selected={selectedId}
                       onSelect={selectMember}
@@ -779,10 +944,15 @@ export default function App() {
                       onQuestions={()=>setQuestionsOpen(true)}
                       onErinNote={openErinNote}
                       onTodo={() => setTodoDepartmentId(department?.id)}
+                      onGuidelines={() => setGuidelinesDepartmentId(department?.id)}
+                      onAccountantGuidelines={()=>setAccountantGuidelinesOpen(true)}
+                      onDeskBlocks={blockId=>{if(department)setDeskBlockEditor({departmentId:department.id,blockId});}}
                       onJournal={() => setJournalOpen(true)}
+                      onTeamJournal={() => setTeamJournalDepartmentId(department?.id)}
                       zoom={zoom}
                     />
                     <div className="room-actions">
+                      <button disabled={!department} onClick={()=>{if(department)setDeskBlockEditor({departmentId:department.id});}}><Pencil size={12}/>팀 이름 설정</button>
                       <button disabled={!department} onClick={()=>setTeamDepartmentId(department?.id)}><BriefcaseBusiness size={12}/>팀 업무·보고서</button>
                       <button onClick={()=>setProfileEditor({})}><Users size={12}/>역할·인재상</button>
                       <button
@@ -976,6 +1146,7 @@ export default function App() {
               <ResizableChat
                 key={selected.id}
                 onClose={() => setSelectedId(undefined)}
+                actions={<button className="icon-button chat-history-button" aria-label={`${selected.name} 작업 이력 열기`} title="작업 이력" onClick={()=>setHistoryMemberId(selected.id)}><History size={14}/><span>이력</span></button>}
               >
                 {selected.companion && <button className="button" onClick={openErinNote}><StickyNote size={13} />Erin에게 메모 남기기</button>}
                 <div className="chat-member">
@@ -1010,6 +1181,20 @@ export default function App() {
                   <div><span>업무 지시</span><strong>{selected.instructionCount === 0 ? 0 : (selected.instructionCount - 1) % 20 + 1}/20</strong><span>다음 인수인계까지 {selected.instructionCount === 0 ? 20 : 19 - (selected.instructionCount - 1) % 20}회</span></div>
                   <progress aria-label="20회 인수인계까지 업무 지시" max={20} value={selected.instructionCount === 0 ? 0 : (selected.instructionCount - 1) % 20 + 1}/>
                 </div>
+                {!archived && !selected.companion && selected.position === "developer" &&
+                  !state?.members.some(member => member.departmentId === selected.departmentId && member.position === "manager") &&
+                  <button className="button team-chat-button" type="button"
+                    disabled={busy(selected) || !!selected.teamRunId || !!selected.queuedMessages?.length || sending || formBusy}
+                    onClick={() => {
+                      setFormBusy(true);
+                      void perform(() => api.appointManager(selected.id)).finally(() => setFormBusy(false));
+                    }}>팀장 자리로 임명</button>}
+                {!archived && selected.position === "manager" && <button className="button team-chat-button" type="button"
+                  disabled={busy(selected) || !!selected.teamRunId || !!selected.queuedMessages?.length || sending || formBusy}
+                  onClick={() => {
+                    setManagerRoleDraft({memberId: selected.id, role: selected.role, profileId: selected.roleProfile?.id});
+                    void api.roleProfiles().then(setProfiles).catch(error => setToast(error.message));
+                  }}>팀장 전문 역할 변경</button>}
                 <details className="chat-settings"><summary>모델·추론·접근 권한 설정</summary>
                 <div className="model-setting">
                   <Sparkles size={13} />
@@ -1128,10 +1313,8 @@ export default function App() {
                       el.scrollHeight - el.scrollTop - el.clientHeight < 70;
                   }}
                 >
-                  {selected.messages.map((msg) => (
-                    <MessageView key={msg.id} message={msg} />
-                  ))}
-                  {selected.messages.length < 2 && (
+                  {transcript}
+                  {conversationReady && selectedMessages.length < 2 && (
                     <div className="chat-welcome">
                       <Logo />
                       <strong>안녕하세요, {selected.name}입니다.</strong>
@@ -1144,7 +1327,7 @@ export default function App() {
                   )}
                   {!archived &&
                     busy(selected) &&
-                    !selected.messages.at(-1)?.running && (
+                    !selectedMessages.at(-1)?.running && (
                       <div className="thinking">
                         <span className="spinner" />
                         {workHealth(selected, workNow).label ||
@@ -1193,7 +1376,8 @@ export default function App() {
                     <Clock3 size={14} />
                     보관된 대화입니다. 현재 팀원을 선택해 주세요.
                   </div>
-                ) : selected.externalSession ? <div className="external-session-notice" role="status"><strong>{selected.externalSession.label}</strong><p>{selected.externalSession.state === 'working' ? '작업이 끝날 때까지 기다립니다.' : 'ChatGPT가 세션을 반환하면 같은 대화로 자동 연결됩니다. 점유가 계속되면 ChatGPT에서 해당 대화를 닫아 주세요.'}</p><small>기존 대화와 예약은 보존됩니다. 연결 후 새 지시를 보낼 수 있습니다.</small></div> : selected.teamRunId ? <div className="archived-notice">팀 업무 참여 중 · 업무 지시와 보고는 팀장이 관리합니다.<button className="button" onClick={()=>setTeamDepartmentId(selected.departmentId)}>팀 업무·보고서</button><button className="button" onClick={()=>void perform(()=>api.stopTeam(selected.teamRunId!))}>팀 업무 중지</button></div> : (
+                ) : selected.ventureMeetingId ? <div className="archived-notice">{VENTURE_NAME} 참여 중<button className="button" onClick={()=>setVentureRunId(selected.ventureMeetingId)}>회의 진행 보기</button></div>
+                : selected.externalSession ? <div className="external-session-notice" role="status"><strong>{selected.externalSession.label}</strong><p>{selected.externalSession.state === 'working' ? '작업이 끝날 때까지 기다립니다.' : 'ChatGPT가 세션을 반환하면 같은 대화로 자동 연결됩니다. 점유가 계속되면 ChatGPT에서 해당 대화를 닫아 주세요.'}</p><small>기존 대화와 예약은 보존됩니다. 연결 후 새 지시를 보낼 수 있습니다.</small></div> : selected.teamRunId ? <div className="archived-notice">팀 업무 참여 중 · 업무 지시와 보고는 팀장이 관리합니다.<button className="button" onClick={()=>setTeamDepartmentId(selected.departmentId)}>팀 업무·보고서</button><button className="button" onClick={()=>void perform(()=>api.stopTeam(selected.teamRunId!))}>팀 업무 중지</button></div> : (
                   <div className="composer-wrap"
                     onDragOver={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault();}}
                     onDrop={e=>{if(e.dataTransfer.files.length){e.preventDefault();void attachFiles(Array.from(e.dataTransfer.files));}}}>
@@ -1204,7 +1388,9 @@ export default function App() {
                     <Attachments files={draftAttachments[selected.id] || []} onRemove={sending?undefined:id=>setDraftAttachments(prev=>({...prev,[selected.id]:(prev[selected.id] || []).filter(a=>a.id!==id)}))}/>
                     <input ref={attachmentInputRef} className="attachment-file-input" type="file" multiple aria-label="첨부파일 선택" onChange={e=>{void attachFiles(Array.from(e.target.files || []));e.target.value='';}}/>
                     <div className="composer">
-                      <textarea
+                      <ResizablePrompt
+                        height={selected.composerHeight}
+                        onResize={height=>void perform(()=>api.setComposerHeight(selected.id,height))}
                         aria-label="업무 지시"
                         disabled={sending}
                         onPaste={e=>{if(e.clipboardData.files.length){e.preventDefault();void attachFiles(Array.from(e.clipboardData.files));}}}
@@ -1274,15 +1460,10 @@ export default function App() {
             ) : department ? (
               <aside className="guide-panel branch-directory">
                 <div className="directory-heading">
-                  <span className="eyebrow">SCRANTON BRANCH DIRECTORY</span>
-                  <h2>
-                    같은 사무실,
-                    <br />
-                    각자의 이야기.
-                  </h2>
-                  <p>{department.name} · PROJECT OFFICE</p>
+                  <h2>{department.name}</h2>
+                  <p>부서 구성원</p>
                 </div>
-                <div className="directory-section-title">PRIVATE OFFICES</div>
+                <div className="directory-section-title">부서 운영</div>
                 <button className="directory-person owner" onClick={() => { setAppearance(department.owner.appearance || { gender: "male", style: 0 }); setModal("character"); }}>
                   <Avatar
                     appearance={department.owner.appearance}
@@ -1325,7 +1506,7 @@ export default function App() {
                   {manager ? <ChevronRight size={13} /> : <Plus size={13} />}
                 </button>
                 <div className="directory-section-title">
-                  FRONT DESK · ERIN’S SEAT
+                  리셉션
                 </div>
                 <button
                   className="directory-person"
@@ -1359,7 +1540,7 @@ export default function App() {
                   {accountant ? <ChevronRight size={13} /> : <Plus size={13} />}
                 </button>
                 <div className="directory-section-title">
-                  THE BULLPEN<span>{developers.length} / 11</span>
+                  스튜디오 팀원<span>{developers.length} / 11</span>
                 </div>
                 <div className="directory-developers">
                   {developers.length ? (
@@ -1504,8 +1685,8 @@ export default function App() {
               </aside>
             )}
             </WorkspaceWindow>
-          </Workspace>
-          <div className="breadcrumb">
+          </Workspace>}
+          {showWorkspace&&<><div className="breadcrumb">
             <span>워크스페이스</span>
             <ChevronRight size={12} />
             <strong>{department?.name || "시작하기"}</strong>
@@ -1609,9 +1790,43 @@ export default function App() {
               <span className="footer-dot" />
               모든 기록은 이 Mac에 저장됩니다
             </span>
-          </footer>
+          </footer></>}
         </main>
       </div>
+      {managerRoleDraft && <Modal title="팀장 전문 역할 변경" onClose={() => {
+        if (!formBusy) setManagerRoleDraft(undefined);
+      }}>
+        <form onSubmit={async event => {
+          event.preventDefault();
+          setFormBusy(true);
+          try {
+            await api.setManagerRole(managerRoleDraft.memberId, managerRoleDraft.role, managerRoleDraft.profileId);
+            setManagerRoleDraft(undefined);
+          } catch (error) {
+            setToast((error as Error).message);
+          } finally {
+            setFormBusy(false);
+          }
+        }}>
+          <label>인재상
+            <select aria-label="팀장 인재상 선택" value={managerRoleDraft.profileId || ""} onChange={event => {
+              const profile = profiles.find(item => item.id === event.target.value);
+              setManagerRoleDraft({...managerRoleDraft, profileId: profile?.id, role: profile?.name ?? managerRoleDraft.role});
+            }}>
+              <option value="">직접 입력</option>
+              {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+            </select>
+          </label>
+          <label>맡을 역할
+            <input required maxLength={60} value={managerRoleDraft.role} onChange={event =>
+              setManagerRoleDraft({...managerRoleDraft, role: event.target.value, profileId: undefined})}/>
+          </label>
+          <div className="modal-actions">
+            <button type="button" className="button secondary" disabled={formBusy} onClick={() => setManagerRoleDraft(undefined)}>취소</button>
+            <button type="submit" className="button primary" disabled={formBusy || !managerRoleDraft.role.trim()}>역할 저장</button>
+          </div>
+        </form>
+      </Modal>}
       {modal === "character" && department && (
         <Modal
           title="내 캐릭터"
@@ -1700,14 +1915,7 @@ export default function App() {
                     onChange={(e) => {
                       const next = e.target.value as Position;
                       setPosition(next);
-                      setRoleProfileId(next === "developer" ? "fullstack" : next === "manager" ? "manager" : undefined);
-                      setRole(
-                        next === "manager"
-                          ? "개발 팀장"
-                          : next === "accountant"
-                            ? "경리 · 리셉션"
-                            : "풀스택 개발자",
-                      );
+                      setHireSeat(undefined);
                     }}
                   >
                     <option
@@ -1726,6 +1934,7 @@ export default function App() {
                 </label>
                 <div className="hire-role-profiles">
                   <strong>역할 선택</strong>
+                  {position === "manager" && <p className="form-note">전문 역할을 선택하거나 직접 입력하세요. 팀 조율 지침은 To-Do로 팀 업무를 시작할 때 전달합니다.</p>}
                   <div className="role-cards" aria-label="채용 역할 선택">{profiles.map(p=><button type="button" key={p.id} aria-pressed={roleProfileId===p.id} onClick={()=>{setRoleProfileId(p.id);setRole(p.name);}}>{p.name}</button>)}<button type="button" aria-pressed={!roleProfileId} onClick={()=>setRoleProfileId(undefined)}>직접 입력</button></div>
                   {roleProfileId && <p className="form-note">입사 즉시 인재상과 인수인계 자료를 순서대로 확인합니다.</p>}
                   <button type="button" className="button" onClick={()=>setProfileEditor({id:roleProfileId})}>인재상 지침 보기·수정</button>
@@ -1795,6 +2004,7 @@ export default function App() {
                       const match = allMembers.find(
                         (member) => handoffOf(member)?.path === event.target.value,
                       );
+                      setSavedHireMemberId(match?.id);
                       setHireHandoff(match && handoffOf(match));
                     }}
                   >
@@ -1836,7 +2046,7 @@ export default function App() {
                       onClick={() =>
                         void perform(async () => {
                           const document = await api.chooseHandoff();
-                          if (document) setHireHandoff(document);
+                          if (document) { setSavedHireMemberId(undefined); setHireHandoff(document); }
                         })
                       }
                     >
@@ -1858,7 +2068,7 @@ export default function App() {
                         <FileText size={14} />{" "}
                         {hireHandoff.path.split(/[\\/]/).pop()} · 미리보기
                       </summary>
-                      <pre>{hireHandoff.text}</pre>
+                      <pre>{hireDocumentText ?? "불러오는 중…"}</pre>
                     </details>
                   ) : null}
                   <p className="form-note">
@@ -2140,8 +2350,7 @@ export default function App() {
           {documentHandoff && <p className="handoff-location"><FolderOpen size={14} /><span>{documentHandoff.path}</span></p>}
           <div className="handoff-document markdown">
             <Markdown remarkPlugins={[remarkGfm]}>
-              {(documentMember.handoff || documentMember.previousHandoff)
-                ?.text || "아직 작성된 문서가 없습니다."}
+              {documentHandoff ? documentText ?? "불러오는 중…" : "아직 작성된 문서가 없습니다."}
             </Markdown>
           </div>
           {confirmHandoffDelete && <div className="handoff-delete-confirm" role="alert">

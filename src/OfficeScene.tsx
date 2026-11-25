@@ -1,5 +1,11 @@
+import {attendeePose,meetingOwner,type Meeting} from '../electron/meetings';
+import {MeetingButton,MeetingPerson,useMeetingClock} from './MeetingScene';
+import {VENTURE_NAME} from '../electron/venture-types';
+import { FocusRoom, OfficeSurfaces, StudioMaterials, StudioSofa as Sofa } from './StudioInterior';
 import {
+  memo,
   useEffect,
+  useMemo,
   useId,
   useRef,
   useState,
@@ -18,12 +24,15 @@ import {
   Navigation,
   Check,
   AlertTriangle,
+  Lightbulb,
 } from "lucide-react";
 import { workHealth, workElapsed } from "../electron/progress";
 import { pendingWorkResult } from "../electron/work-results";
+import {deskBlocks,deskBlockNames,type DeskBlockId} from '../electron/desk-blocks';
 import { useWorkClock } from "./WorkProgress";
 import { api, type Member, type Position, type Department } from "./api";
 import { PixelPerson, PERSON_WIDTH, PERSON_HEIGHT } from "./Characters";
+export {Window as RoomWindow,Plant as RoomPlant,Sofa as RoomSofa,Chair as RoomChair,Desk as RoomDesk,Cabinet as RoomCabinet};
 import {
   createJourney,
   entryPoint,
@@ -37,6 +46,7 @@ import {
   stations,
   desks,
   walls,
+  focusMeetingIsland,
   findPath,
   isWalkable,
   type Point,
@@ -81,57 +91,27 @@ function Label({
   );
 }
 function Window({ x, w = 150 }: { x: number; w?: number }) {
-  return (
-    <g transform={`translate(${x} 40)`}>
-      <rect x="-4" y="-4" width={w + 8} height="46" fill="#687b83" />
-      <rect width={w} height="40" fill="#bbd3d5" />
-      <path
-        d={`M0 12h${w}M0 28h${w}M${w / 2} 0v40`}
-        stroke="#dae8e3"
-        strokeWidth="3"
-      />
-      {Array.from({ length: 8 }, (_, i) => (
-        <path
-          key={i}
-          d={`M2 ${i * 5 + 2}h${w - 4}`}
-          stroke="#efebdd"
-          strokeWidth="2"
-        />
-      ))}
-      <rect x="-6" y="40" width={w + 12} height="5" fill="#fff9e8" />
-    </g>
-  );
+  return <g transform={`translate(${x} 45)`}>
+    <rect x="-3" y="-3" width={w+6} height="38" fill="#4c6068"/>
+    <rect width={w} height="32" fill="#c8e3e8"/>
+    <path d={`M0 26Q${w*.35} 22 ${w} 29v3H0Z`} fill="#a3bec7"/>
+    <path d={`M${w*.15} 0h14l-18 32H${w*.15-18}zM${w*.74} 0h5l-17 32h-5z`} fill="#eefafa" opacity=".8"/>
+    <path d={`M${w*.54} 0v32`} stroke="#71858b" strokeWidth="2"/>
+    <path d={`M-5 35h${w+10}`} stroke="#f7fcfc" strokeWidth="5"/>
+  </g>;
 }
-function Plant({ x, y }: { x: number; y: number }) {
-  return (
-    <g transform={`translate(${x} ${y})`}>
-      <ellipse cy="5" rx="20" ry="7" fill="#1e313126" />
-      <path d="M-14-12h28L11 8h-22Z" fill="#8b6048" />
-      <path
-        d="M-11-10h7v16h-5M-11-13h22"
-        fill="none"
-        stroke="#bd926d"
-        strokeWidth="3"
-      />
-      <path
-        d="M0-14v-50M0-24l-16-15M0-33l16-16"
-        fill="none"
-        stroke="#3e5944"
-        strokeWidth="4"
-      />
-      <path
-        d="M-3-29h-13v-5h-9v-13h14v6h8M2-38h13v-7h8v-13H10v9H2M-5-52v-19H5v19Z"
-        fill="#506b4b"
-      />
-      <path
-        d="M-20-44h10v7M13-53h6v6M-2-65v10"
-        stroke="#8ea371"
-        fill="none"
-        strokeWidth="3"
-      />
-      <path d="M-8-29h9v5M3-40h9" stroke="#aac183" strokeWidth="2" />
-    </g>
-  );
+function Plant({x,y}: {x:number;y:number}) {
+  return <g transform={`translate(${x} ${y})`} shapeRendering="geometricPrecision">
+    <ellipse cx="3" cy="7" rx="17" ry="5" fill="#283a4330"/>
+    <path d="M-13-16h26l-3 23h-20z" fill="#adbfc3"/>
+    <path d="M-9-15h5l1 20h-5z" fill="#e4eff1"/>
+    <ellipse cy="-16" rx="13" ry="4" fill="#526660"/>
+    {[-54,-28,4,34,56].map((angle,i)=><g key={angle} transform={`translate(0 -16) rotate(${angle})`}>
+      <path d="M0 0q5-22 0-45" stroke="#355f50" strokeWidth="2" fill="none"/>
+      <path d="M1-11q-17-11-6-38Q8-39 1-11Z" fill={i%2?'#327c63':'#4d9777'}/>
+      <path d="M1-14q-3-13-5-30" stroke="#90b995" fill="none"/>
+    </g>)}
+  </g>;
 }
 function Cabinet({
   x,
@@ -147,8 +127,8 @@ function Cabinet({
   return (
     <g transform={`translate(${x} ${y})`}>
       <rect x="4" y="8" width={w} height={h} fill="#2b3e3e26" />
-      <rect width={w} height={h} fill="#727f7d" />
-      <rect y="-8" width={w} height="8" fill="#c8c9b9" />
+      <rect width={w} height={h} fill="#57676f" />
+      <rect y="-8" width={w} height="8" fill="#e5ecee" />
       {[0, 1, 2].map((i) => (
         <g key={i}>
           <rect
@@ -156,76 +136,34 @@ function Cabinet({
             y={(i * h) / 3 + 2}
             width={w - 6}
             height={h / 3 - 3}
-            fill="#9da99e"
+            fill="#aabbbf"
           />
           <rect
             x={w / 2 - 9}
             y={(i * h) / 3 + 6}
             width="18"
             height="4"
-            fill="#e2dfcc"
+            fill="#eef5f6"
           />
           <path
             d={`M${w / 2 - 6} ${(i * h) / 3 + 11}h12`}
-            stroke="#566b68"
+            stroke="#384a51"
             strokeWidth="2"
           />
         </g>
       ))}
-    </g>
-  );
-}
-function Sofa({
-  x,
-  y,
-  w = 55,
-  h = 125,
-}: {
-  x: number;
-  y: number;
-  w?: number;
-  h?: number;
-}) {
-  return (
-    <g transform={`translate(${x} ${y})`}>
-      <rect x="4" y="8" width={w + 3} height={h} fill="#20333d22" />
-      <rect width={w} height={h} fill="#4b6565" />
-      <rect x="5" y="-10" width={w - 10} height={h} fill="#69827a" />
-      {[0, 1, 2].map((i) => (
-        <g key={i}>
-          <rect
-            x="12"
-            y={(i * h) / 3 + 3}
-            width={w - 22}
-            height={h / 3 - 5}
-            fill="#8b9e88"
-          />
-          <path
-            d={`M15 ${(i * h) / 3 + 7}h${w - 28}`}
-            stroke="#adb59a"
-            strokeWidth="2"
-          />
-        </g>
-      ))}
-      <rect x="-3" y="-7" width="12" height={h + 3} fill="#7f947e" />
-      <rect x={w - 7} y="-7" width="12" height={h + 3} fill="#536e68" />
     </g>
   );
 }
 function Chair({ x, y }: { x: number; y: number }) {
-  return (
-    <g transform={`translate(${x} ${y})`}>
-      <ellipse cy="8" rx="23" ry="8" fill="#23333a20" />
-      <path
-        d="M0-4v14m-18 0h36M-12 5l-5 10M12 5l5 10"
-        stroke="#56646a"
-        strokeWidth="3"
-      />
-      <rect x="-20" y="-18" width="40" height="19" fill="#344954" />
-      <rect x="-17" y="-29" width="34" height="17" fill="#566d75" />
-      <path d="M-14-27h28M-17-7h34" stroke="#7a8c8e" strokeWidth="2" />
-    </g>
-  );
+  return <g transform={`translate(${x} ${y})`} shapeRendering="geometricPrecision">
+    <ellipse cy="9" rx="22" ry="6" fill="#28353930"/>
+    <path d="M0-6v14m0-2-17 4m17-4 16 4m-16-4-8 8" stroke="#8b9ca4" strokeWidth="3" fill="none"/>
+    <rect x="-16" y="-15" width="33" height="15" rx="5" fill="#232d34"/>
+    <rect x="-15" y="-30" width="31" height="21" rx="5" fill="#37424a"/>
+    <path d="M-12-25h25m-25 4h25m-25 4h25" stroke="#64737b"/>
+    <path d="M-20-14v8q0 4 5 4m35-12v8q0 4-5 4" stroke="#c2cfd3" strokeWidth="3" fill="none"/>
+  </g>;
 }
 function Desk({
   desk,
@@ -237,37 +175,21 @@ function Desk({
   id: string;
 }) {
   const { x, y, w, h, executive, vertical } = desk;
+  const glassTop = desk.seat === 3 || desk.seat === 4 || desk.seat === 5;
+  const topMaterial = executive ? 'walnut' : glassTop ? 'glass' : 'wood';
   const mx = vertical ? w / 2 - 19 : w / 2 - 26,
     my = vertical ? 25 : 6;
   const work = desk.seat === undefined ? { facing: "back", monitor: { x: x + mx + 21, y: y + my }, keyboard: { x: x + mx + 21, y: y + h - 3 } } : workstation(desk.seat);
   return (
     <g data-desk-seat={desk.seat} transform={`translate(${x} ${y})`}>
-      <rect x="6" y="14" width={w + 3} height={h + 10} fill="#27343b25" />
-      <rect x="7" y={h - 4} width="9" height="28" fill="#605f56" />
-      <rect x={w - 17} y={h - 4} width="9" height="28" fill="#605f56" />
-      <rect
-        y="-8"
-        width={w}
-        height={h + 20}
-        fill={executive ? "#785338" : "#99754c"}
-      />
-      <rect
-        y="-14"
-        width={w}
-        height={h + 14}
-        fill={`url(#${id}-${executive ? "walnut" : "wood"})`}
-      />
-      <path
-        d={`M2-12h${w - 4}M2-10v${h + 8}`}
-        stroke="#e2c696"
-        strokeWidth="2"
-        opacity=".7"
-      />
-      <path
-        d={`M0 ${h}h${w}M0 ${h + 3}h${w}`}
-        stroke="#745439"
-        strokeWidth="1"
-      />
+      <rect x="5" y="13" width={w} height={h+6} rx="5" fill="#27343b23"/>
+      <path d={`M8 ${h-3}v21h10m${w-38} 0h11v-21`} fill="none" stroke="#52636a" strokeWidth="5"/>
+      <rect y="-9" width={w} height={h+14} rx="5" fill={executive?'#543331':'#83969f'}/>
+      <rect y="-13" width={w} height={h+13} rx="5" fill={`url(#${id}-${topMaterial})`}/>
+      <path d={`M5-12h${w-10}`} stroke={executive?'#ab796a':'#f6fcff'} strokeWidth="2"/>
+      {glassTop && <g fill="none" stroke="#729e9b" opacity=".52">
+        <rect x="4" y="-10" width={w-8} height={h+6} rx="4" stroke="#f4ffff" strokeWidth="2"/>
+      </g>}
       <g className="desk-equipment" data-facing={work.facing}>
       {(work.facing === "back" || work.facing === "front") ? (
       <g transform={`translate(${work.monitor.x - x - 21} ${work.monitor.y - y})`}>
@@ -303,23 +225,11 @@ function Desk({
           : <><rect x="-7" y="-15" width="14" height="30" fill="#d7d9cd" /><path d="M-4-12v24M0-12v24M4-12v24" stroke="#8e9c98" /></>}
       </g>
       </g>
-      <g
-        transform={`translate(${vertical ? 13 : 14} ${vertical ? h - 37 : h - 30})`}
-      >
-        <rect x="2" y="3" width="22" height="26" fill="#806e4e44" />
-        <rect width="22" height="26" fill="#f6edcd" />
-        <path
-          d="M4 5h14M4 9h14M4 13h12M4 17h14"
-          stroke="#b7b099"
-          strokeWidth="1"
-        />
-        <rect x="18" y="3" width="2" height="18" fill="#3d6069" />
-      </g>
-      <g transform={`translate(${w - 19} ${h - 18})`}>
-        <ellipse cy="5" rx="8" ry="3" fill="#654a3544" />
-        <rect x="-6" y="-5" width="10" height="12" fill="#f4e8cd" />
-        <path d="M4-3h4v7H4" stroke="#e5d5b4" fill="none" strokeWidth="2" />
-        <rect x="-4" y="-4" width="6" height="3" fill="#795844" />
+      <g transform={`translate(12 ${h-28}) rotate(-5)`}>
+        <rect x="1" y="2" width="19" height="22" fill="#52667055"/>
+        <rect width="19" height="22" fill="#f8f7f4"/>
+        <path d="M3 3h13v11H3Z" fill={vertical?'#246e62':'#c36049'}/>
+        <path d="M3 18h9" stroke="#252d32" strokeWidth="2"/>
       </g>
     </g>
   );
@@ -337,22 +247,14 @@ function GlassWall({ r }: { r: Rect }) {
       />
       {horizontal ? (
         <>
-          <rect x={r.x} y={r.y - 43} width={r.w} height="43" fill="#adc5ba22" />
+          <rect x={r.x} y={r.y - 43} width={r.w} height="43" fill="#b7e0ea48" />
           <path
             d={`M${r.x} ${r.y}v-46h${r.w}v46`}
             fill="none"
             stroke="#5d716f"
             strokeWidth="4"
           />
-          {Array.from({ length: 7 }, (_, i) => (
-            <path
-              key={i}
-              d={`M${r.x} ${r.y - 39 + i * 5}h${r.w}`}
-              stroke="#e2e0c5"
-              strokeWidth="2"
-              opacity=".7"
-            />
-          ))}
+          <path d={`M${r.x+2} ${r.y-42}h${r.w-4}`} stroke="#f2fbff" strokeWidth="2"/>
           {Array.from({ length: Math.floor(r.w / 70) }, (_, i) => (
             <path
               key={i}
@@ -361,7 +263,7 @@ function GlassWall({ r }: { r: Rect }) {
               strokeWidth="3"
             />
           ))}
-          <rect x={r.x} y={r.y} width={r.w} height="6" fill="#b7b5a0" />
+          <rect x={r.x} y={r.y} width={r.w} height="6" fill="#7e9198" />
         </>
       ) : (
         <>
@@ -370,29 +272,195 @@ function GlassWall({ r }: { r: Rect }) {
             y={r.y - 40}
             width={r.w}
             height={r.h + 40}
-            fill="#b9bba9"
+            fill="#adc0c7"
           />
           <rect
             x={r.x}
             y={r.y - 40}
             width="4"
             height={r.h + 40}
-            fill="#e3dfc8"
+            fill="#eaf5f6"
           />
           <rect
             x={r.x + r.w - 3}
             y={r.y - 40}
             width="3"
             height={r.h + 40}
-            fill="#78847d"
+            fill="#657881"
           />
         </>
       )}
     </g>
   );
 }
+type SceneLayer = { y: number; key: string; node: ReactNode };
+
+function roomFurniture(id: string, hasDepartment: boolean, occupied: ReadonlySet<number>, hasJourneys: boolean) {
+  const layers: SceneLayer[] = [];
+  desks.forEach((desk, i) =>
+    layers.push({
+      y: desk.y + desk.h,
+      key: `desk${i}`,
+      node: (
+        <Desk
+          desk={desk}
+          occupied={
+            desk.seat === undefined
+              ? hasDepartment
+              : occupied.has(desk.seat)
+          }
+          id={id}
+        />
+      ),
+    }),
+  );
+  layers.push({
+    key: 'focus-meeting-seats',
+    y: focusMeetingIsland.y + focusMeetingIsland.h,
+    node: <FocusRoom {...focusMeetingIsland}/>,
+  });
+  walls.forEach((r, i) =>
+    layers.push({ y: r.y + r.h, key: `wall${i}`, node: <GlassWall r={r} /> }),
+  );
+  layers.push({
+    y: 545,
+    key: "reception",
+    node: (
+      <g>
+        <rect x="105" y="510" width="155" height="35" fill="#47645d" />
+        <rect
+          x="100"
+          y="480"
+          width="160"
+          height="45"
+          fill={`url(#${id}-wood)`}
+        />
+        <rect x="250" y="480" width="35" height="185" fill="#448471" />
+        <rect
+          x="250"
+          y="478"
+          width="35"
+          height="170"
+          fill={`url(#${id}-wood)`}
+        />
+        <path
+          d="M103 483h177v163"
+          stroke="#e3f2ef"
+          strokeWidth="3"
+          fill="none"
+        />
+        <rect x="130" y="457" width="43" height="31" fill="#344d58" />
+        <rect x="134" y="461" width="35" height="23" fill="#739598" />
+        <rect x="150" y="488" width="7" height="12" fill="#5c7276" />
+        <rect x="137" y="518" width="35" height="9" fill="#d2d6c3" />
+        <rect x="205" y="490" width="25" height="18" fill="#e9dfbc" />
+        <path
+          d="M208 493h19m-19 5h17m-17 5h15"
+          stroke="#b5ac87"
+          strokeWidth="1"
+        />
+        <rect x="107" y="525" width="133" height="21" fill="#254452" />
+        <text x="173" y="540" textAnchor="middle" className="reception-sign">
+          DUNDER MIFFLIN
+        </text>
+      </g>
+    ),
+  });
+  [
+    { x: 65, y: 365, w: 34, h: 100 },
+    { x: 970, y: 140, w: 65, h: 145 },
+  ].forEach((p, i) =>
+    layers.push({ y: p.y + p.h, key: `sofa${i}`, node: <Sofa {...p} /> }),
+  );
+  [
+    { x: 250, y: 100, w: 38, h: 55 },
+    { x: 480, y: 100, w: 45, h: 45 },
+    { x: 600, y: 105, w: 90, h: 30 },
+    { x: 660, y: 370, w: 240, h: 25 },
+    { x: 1025, y: 430, w: 48, h: 120 },
+    { x: 130, y: 1050, w: 220, h: 28 },
+  ].forEach((p, i) =>
+    layers.push({ y: p.y + p.h, key: `cab${i}`, node: <Cabinet {...p} /> }),
+  );
+  layers.push({
+    key: 'gallery-console', y: 396,
+    node: <g transform="translate(674 369)" shapeRendering="geometricPrecision">
+      <rect y="-8" width="70" height="7" rx="2" fill="#e6edee"/>
+      <path d="M10-10c-3-20 7-34 22-34s27 15 23 34h-9c3-15-4-25-14-25s-17 11-13 25Z" fill="#d64d39"/>
+      <rect x="88" y="-31" width="32" height="29" fill="#303a43"/>
+      <rect x="90" y="-29" width="28" height="24" fill="#f3f1ed"/>
+      <path d="M92-8l13-18 10 18z" fill="#376d63"/>
+      <path d="M140-5h30m-28-3h25m-24-3h28" stroke="#535370" strokeWidth="2"/>
+    </g>,
+  });
+  [
+    { x: 115, y: 370 },
+    { x: 1045, y: 125 },
+    { x: 1045, y: 1050 },
+    { x: 470, y: 785 },
+  ].forEach((p, i) =>
+    layers.push({ y: p.y, key: `plant${i}`, node: <Plant {...p} /> }),
+  );
+  layers.push({
+    y: 191,
+    key: "entry-door",
+    node: (
+      <g className={hasJourneys ? "entry-door open" : "entry-door"}>
+        <rect x="36" y="105" width="24" height="99" fill="#c1cdd0" />
+        <rect x="40" y="109" width="18" height="91" fill="#2c454b" />
+        <path
+          d="M58 111l29 13v78l-29-4Z"
+          fill="#507c78"
+          stroke="#344c50"
+          strokeWidth="2"
+        />
+        <path d="M63 123l17 7v31l-17-4Z" fill="#bedbe0" />
+        <rect x="77" y="172" width="4" height="7" fill="#e5f2f5" />
+        <text x="85" y="97" textAnchor="middle" className="map-label-sub">
+          IN / OUT
+        </text>
+      </g>
+    ),
+  });
+  return layers;
+}
+
+const RoomSurfaces = memo(function RoomSurfaces({ id }: { id: string }) {
+  return <>
+    <StudioMaterials id={id}/>
+    <OfficeSurfaces id={id}/>
+    {[{x:70,w:110},{x:290,w:185},{x:600,w:180},{x:835,w:190}].map(window=><Window key={window.x} {...window}/>)}
+    <Label x={132} y={205} sub="SCRANTON · 2F">
+      입구
+    </Label>
+    <Label x={385} y={115} sub="MICHAEL’S OFFICE">
+      팀장실
+    </Label>
+    <Label x={805} y={115} sub="FORMER CONFERENCE ROOM">
+      대표실
+    </Label>
+    <Label x={165} y={440} sub="ERIN’S DESK">
+      리셉션 · 경리
+    </Label>
+    <Label x={944} y={1027} sub="MEETING ROOM">
+      포커스 룸
+    </Label>
+    <g opacity=".6" stroke="#f2fcff" fill="none" strokeWidth="2">
+      <path d="M95 300v-80q85 0 85 80M450 330v-80q85 0 85 80M655 330v-80q-85 0-85 80M950 815v-80q90 0 90 80" />
+    </g>
+    <rect x="100" y="635" width="130" height="37" fill="#286a5d" />
+    <text x="165" y="659" textAnchor="middle" className="welcome-mat">
+      WELCOME
+    </text>
+  </>;
+});
+
 export default function OfficeScene({
   members,
+  meeting,
+  onMeeting,
+  onVenture,
+  onVentureCabinet,
   selected,
   onSelect,
   onReadResults,
@@ -407,10 +475,18 @@ export default function OfficeScene({
   onErinNote,
   onTodo,
   onJournal,
+  onTeamJournal,
+  onGuidelines,
+  onAccountantGuidelines,
   onCustomize,
+  onDeskBlocks,
   zoom,
 }: {
   members: Member[];
+  meeting?:Meeting;
+  onMeeting:(origin:Point,origins:ReadonlyMap<string,Point>)=>void;
+  onVenture?:()=>void;
+  onVentureCabinet?:()=>void;
   selected?: string;
   onSelect: (id: string) => void;
   onReadResults: (id: string, resultIds: string[]) => void;
@@ -425,14 +501,27 @@ export default function OfficeScene({
   onErinNote: () => void;
   onTodo: () => void;
   onJournal: () => void;
+  onTeamJournal: () => void;
+  onGuidelines: () => void;
+  onAccountantGuidelines: () => void;
   onCustomize: () => void;
+  onDeskBlocks:(blockId?:DeskBlockId)=>void;
   zoom: number;
 }) {
-  const workNow = useWorkClock();
+  const workNow = useWorkClock(members.some(member => member.progress));
   const id = useId().replace(/:/g, ""),
     svgRef = useRef<SVGSVGElement>(null);
+  const [compactBlocks,setCompactBlocks]=useState(false);
+  useEffect(()=>{
+    const scene=svgRef.current?.parentElement;if(!scene)return;
+    const observer=new ResizeObserver(()=>setCompactBlocks(scene.clientWidth<480));
+    observer.observe(scene);return()=>observer.disconnect();
+  },[]);
+  const focusMeeting=meeting?.venue==='focus'&&meeting.departmentId===department?.id?meeting:undefined;
+  const clock=useMeetingClock(focusMeeting);
+  const away=new Set(meeting?.attendees.map(person=>person.id));
   const [player, setPlayer] = useState<Point>(() =>
-    department ? entryPoint : ownerHome,
+    meeting ? focusMeeting?.attendees[0].route[0] || department?.owner.location || ownerHome : department ? entryPoint : ownerHome,
   );
   const playerRef = useRef(player),
     routeRef = useRef<Point[]>([]),
@@ -440,13 +529,23 @@ export default function OfficeScene({
     lastFrame = useRef(0);
   const [moving, setMoving] = useState(false),
     [target, setTarget] = useState<Point>(),
-    [entering, setEntering] = useState(!!department),
+    [entering, setEntering] = useState(!!department&&!meeting),
     [notice, setNotice] = useState("빈 바닥을 클릭하면 대표가 이동합니다");
   const [journeyClock, setJourneyClock] = useState(Date.now);
   const [facing, setFacing] = useState(1);
   const [companionEntry] = useState(() =>
     createJourney("arrival", 9, Date.now() + 350),
   );
+  useEffect(()=>{
+    if(!meeting?.ventureId)return;
+    cancelAnimationFrame(frameRef.current);
+    routeRef.current=[];
+    setMoving(false);setTarget(undefined);setEntering(false);
+    if(focusMeeting){
+      playerRef.current=focusMeeting.attendees[0].route[0];
+      setPlayer(playerRef.current);
+    }
+  },[meeting?.ventureId]);
   const companionEntering = journeyClock < companionEntry.endsAt;
   const hasJourneys =
     members.some((m) => !!m.journey && journeyClock < m.journey.endsAt) ||
@@ -540,19 +639,22 @@ export default function OfficeScene({
     setNotice("이동 중 · 다른 바닥을 클릭하면 목적지를 바꿉니다");
     frameRef.current = requestAnimationFrame(advance);
   };
+  useEffect(()=>{
+    if(department)void api.enterDepartment(department.id).catch(e=>setNotice(e.message));
+  },[department?.id]);
+  const enteredDepartment=useRef(!!meeting);
   useEffect(() => {
-    if (!department) return;
+    if (!department || enteredDepartment.current) return;
+    if(meeting){enteredDepartment.current=true;return;}
     const timer = setTimeout(() => {
-      void api
-        .enterDepartment(department.id)
-        .catch((e) => setNotice(e.message));
+      enteredDepartment.current=true;
       move(ownerHome);
       setEntering(false);
     }, 900);
     return () => clearTimeout(timer);
-  }, [department?.id]);
+  }, [department?.id, !!meeting]);
   const clickFloor = (e: MouseEvent<SVGSVGElement>) => {
-    if (!department || entering) return;
+    if (!department || entering || meeting) return;
     const svg = svgRef.current,
       matrix = svg?.getScreenCTM();
     if (!svg || !matrix) return;
@@ -562,116 +664,13 @@ export default function OfficeScene({
     const p = screen.matrixTransform(matrix.inverse());
     move({ x: Math.round(p.x), y: Math.round(p.y) });
   };
-  const layers: { y: number; key: string; node: ReactNode }[] = [];
-  desks.forEach((desk, i) =>
-    layers.push({
-      y: desk.y + desk.h,
-      key: `desk${i}`,
-      node: (
-        <Desk
-          desk={desk}
-          occupied={
-            desk.seat === undefined
-              ? !!department
-              : members.some((m) => m.seat === desk.seat)
-          }
-          id={id}
-        />
-      ),
-    }),
+  const occupiedSeats = members.map(member => member.seat).sort((a, b) => a - b).join(',');
+  const hasDepartment = !!department;
+  const furniture = useMemo(
+    () => roomFurniture(id, hasDepartment, new Set(occupiedSeats.split(',').filter(Boolean).map(Number)), hasJourneys),
+    [id, hasDepartment, occupiedSeats, hasJourneys],
   );
-  walls.forEach((r, i) =>
-    layers.push({ y: r.y + r.h, key: `wall${i}`, node: <GlassWall r={r} /> }),
-  );
-  layers.push({
-    y: 545,
-    key: "reception",
-    node: (
-      <g>
-        <rect x="105" y="510" width="155" height="35" fill="#79583e" />
-        <rect
-          x="100"
-          y="480"
-          width="160"
-          height="45"
-          fill={`url(#${id}-wood)`}
-        />
-        <rect x="250" y="480" width="35" height="185" fill="#997750" />
-        <rect
-          x="250"
-          y="478"
-          width="35"
-          height="170"
-          fill={`url(#${id}-wood)`}
-        />
-        <path
-          d="M103 483h177v163"
-          stroke="#ead1a4"
-          strokeWidth="3"
-          fill="none"
-        />
-        <rect x="130" y="457" width="43" height="31" fill="#344d58" />
-        <rect x="134" y="461" width="35" height="23" fill="#739598" />
-        <rect x="150" y="488" width="7" height="12" fill="#5c7276" />
-        <rect x="137" y="518" width="35" height="9" fill="#d2d6c3" />
-        <rect x="205" y="490" width="25" height="18" fill="#e9dfbc" />
-        <path
-          d="M208 493h19m-19 5h17m-17 5h15"
-          stroke="#b5ac87"
-          strokeWidth="1"
-        />
-        <rect x="107" y="525" width="133" height="21" fill="#254452" />
-        <text x="173" y="540" textAnchor="middle" className="reception-sign">
-          DUNDER MIFFLIN
-        </text>
-      </g>
-    ),
-  });
-  [
-    { x: 65, y: 365, w: 34, h: 100 },
-    { x: 970, y: 140, w: 65, h: 145 },
-  ].forEach((p, i) =>
-    layers.push({ y: p.y + p.h, key: `sofa${i}`, node: <Sofa {...p} /> }),
-  );
-  [
-    { x: 250, y: 100, w: 38, h: 55 },
-    { x: 480, y: 100, w: 45, h: 45 },
-    { x: 600, y: 105, w: 90, h: 30 },
-    { x: 660, y: 370, w: 240, h: 25 },
-    { x: 1025, y: 430, w: 48, h: 120 },
-    { x: 130, y: 1050, w: 220, h: 28 },
-  ].forEach((p, i) =>
-    layers.push({ y: p.y + p.h, key: `cab${i}`, node: <Cabinet {...p} /> }),
-  );
-  [
-    { x: 115, y: 370 },
-    { x: 1045, y: 125 },
-    { x: 1045, y: 1050 },
-    { x: 470, y: 785 },
-  ].forEach((p, i) =>
-    layers.push({ y: p.y, key: `plant${i}`, node: <Plant {...p} /> }),
-  );
-  layers.push({
-    y: 191,
-    key: "entry-door",
-    node: (
-      <g className={hasJourneys ? "entry-door open" : "entry-door"}>
-        <rect x="36" y="105" width="24" height="99" fill="#d8d5bb" />
-        <rect x="40" y="109" width="18" height="91" fill="#2c454b" />
-        <path
-          d="M58 111l29 13v78l-29-4Z"
-          fill="#a6895b"
-          stroke="#665e46"
-          strokeWidth="2"
-        />
-        <path d="M63 123l17 7v31l-17-4Z" fill="#a8b9a9" />
-        <rect x="77" y="172" width="4" height="7" fill="#e4cf96" />
-        <text x="85" y="97" textAnchor="middle" className="map-label-sub">
-          IN / OUT
-        </text>
-      </g>
-    ),
-  });
+  const layers = [...furniture];
   stations.forEach(({ point: seatPoint, seat }) => {
     const m = members.find((m) => m.seat === seat);
     const seated = !!m && !poses.has(m.id) && ["working", "handoff", "onboarding"].includes(m.status);
@@ -680,7 +679,7 @@ export default function OfficeScene({
       key: `chair${seat}`,
       node: <Chair x={seatPoint.x} y={seatPoint.y - 6} />,
     });
-    if (!m) return;
+    if (!m || away.has(m.id)) return;
     const pose = poses.get(m.id),
       point = pose?.point || (seated ? workSeat(seat) : seatPoint);
     const health = workHealth(m, workNow);
@@ -709,7 +708,7 @@ export default function OfficeScene({
               rx="29"
               ry="10"
               fill="none"
-              stroke="#f3d18b"
+              stroke="#f28c6f"
               strokeWidth="2"
               className="selection-ring"
             />
@@ -741,7 +740,12 @@ export default function OfficeScene({
       ),
     });
   });
-  if (department)
+  if(focusMeeting)for(const person of focusMeeting.attendees){
+    const pose=attendeePose(person,focusMeeting,clock);
+    layers.push({key:'meeting-'+person.id,y:pose.settled?Math.max(999,pose.point.y)+pose.point.y/10000:pose.point.y,
+      node:<MeetingPerson person={person} pose={pose} company={false} onSelect={person.id===meetingOwner?onOwner:()=>onSelect(person.id)}/>});
+  }
+  if (department && !meeting)
     layers.push({
       y: player.y,
       key: "player",
@@ -765,7 +769,7 @@ export default function OfficeScene({
             rx="27"
             ry="10"
             fill="none"
-            stroke="#f0d08c"
+            stroke="#e17a61"
             strokeWidth="2"
           />
           <g
@@ -787,12 +791,12 @@ export default function OfficeScene({
       <div className="world-instructions">
         <span>
           <MousePointer2 size={12} />
-          {moving ? "대표가 이동 중입니다" : notice}
+          {meeting ? (meeting.endedAt!==undefined?'회의를 마치고 자리로 복귀 중입니다':meeting.ventureId?`${VENTURE_NAME} · 대표 포함 ${meeting.attendees.length}명`:meeting.venue==='company'?'대표가 회사 라운지 전사 회의에 참석 중입니다':`포커스룸 회의 · 대표 포함 ${meeting.attendees.length}명`) : moving ? '대표가 이동 중입니다' : notice}
         </span>
         {department && (
           <div>
             <button
-              disabled={entering}
+              disabled={entering||!!meeting}
               onClick={() => move(ownerHome)}
               title="대표실로 걸어가기"
             >
@@ -819,177 +823,7 @@ export default function OfficeScene({
             aria-label={`${departmentName} The Office 사무실 배치도`}
             onClick={clickFloor}
           >
-            <defs>
-              <pattern
-                id={`${id}-carpet`}
-                width="12"
-                height="12"
-                patternUnits="userSpaceOnUse"
-              >
-                <rect width="12" height="12" fill="#91a096" />
-                <path
-                  d="M0 2h3m4 3h4M2 9h4m3 1h2"
-                  stroke="#7d8e86"
-                  strokeWidth="1"
-                />
-                <path d="M4 0v2m6 5v2M0 7h2" stroke="#a3aea0" strokeWidth="1" />
-              </pattern>
-              <pattern
-                id={`${id}-wood`}
-                width="32"
-                height="16"
-                patternUnits="userSpaceOnUse"
-              >
-                <rect width="32" height="16" fill="#c8a06b" />
-                <path
-                  d="M0 3h32m-27 4h19M0 12h32M2 15h17"
-                  stroke="#b28a58"
-                  strokeWidth="1"
-                />
-                <path d="M1 1h24M12 9h19" stroke="#ddba81" strokeWidth="1" />
-              </pattern>
-              <pattern
-                id={`${id}-walnut`}
-                width="32"
-                height="16"
-                patternUnits="userSpaceOnUse"
-              >
-                <rect width="32" height="16" fill="#99734f" />
-                <path
-                  d="M0 3h32M4 7h18M0 12h32"
-                  stroke="#815c3e"
-                  strokeWidth="1"
-                />
-                <path d="M0 1h23M10 9h19" stroke="#b18a60" strokeWidth="1" />
-              </pattern>
-              <pattern
-                id={`${id}-tile`}
-                width="28"
-                height="28"
-                patternUnits="userSpaceOnUse"
-              >
-                <rect width="28" height="28" fill="#cdc9b2" />
-                <path
-                  d="M0 0h28v28"
-                  stroke="#b7b49e"
-                  fill="none"
-                  strokeWidth="2"
-                />
-                <path d="M2 2h24" stroke="#e0dbc3" strokeWidth="1" />
-              </pattern>
-              <pattern
-                id={`${id}-rug`}
-                width="10"
-                height="10"
-                patternUnits="userSpaceOnUse"
-              >
-                <rect width="10" height="10" fill="#6e837d" />
-                <path d="M1 0v10M5 0v10" stroke="#788b80" strokeWidth="1" />
-              </pattern>
-            </defs>
-            <path
-              d="M40 92h1040v1004H80V710H40Z"
-              fill="#324952"
-              transform="translate(8 11)"
-            />
-            <path d="M40 85h1040v995H80V700H40Z" fill={`url(#${id}-carpet)`} />
-            <rect
-              x="42"
-              y="85"
-              width="178"
-              height="215"
-              fill={`url(#${id}-tile)`}
-            />
-            <rect
-              x="234"
-              y="90"
-              width="312"
-              height="237"
-              fill={`url(#${id}-rug)`}
-            />
-            <rect
-              x="566"
-              y="90"
-              width="510"
-              height="237"
-              fill={`url(#${id}-rug)`}
-            />
-            <rect x="650" y="140" width="290" height="168" fill="#49676155" />
-            <rect
-              x="656"
-              y="146"
-              width="278"
-              height="156"
-              fill="none"
-              stroke="#a4ad8a"
-              strokeWidth="2"
-            />
-            <rect
-              x="814"
-              y="827"
-              width="260"
-              height="245"
-              fill={`url(#${id}-rug)`}
-            />
-            <path d="M40 90V27h1040v63" fill="#d9d5c0" />
-            <path d="M40 27h1040v7H40" fill="#f4eed9" />
-            <path d="M40 88h1040" stroke="#a5ab96" strokeWidth="6" />
-            {[
-              { x: 70, w: 110 },
-              { x: 290, w: 185 },
-              { x: 600, w: 180 },
-              { x: 835, w: 190 },
-            ].map((p) => (
-              <Window key={p.x} {...p} />
-            ))}
-            <path
-              d="M40 30v670h40v380h1000V30"
-              fill="none"
-              stroke="#dad6c0"
-              strokeWidth="10"
-            />
-            <path
-              d="M47 90v604m40 25v353h986V90"
-              fill="none"
-              stroke="#aeb6a3"
-              strokeWidth="3"
-            />
-            <path
-              d="M296 90l85 0 78 220h-85Z M600 90h80l78 220h-80Z M865 90h80l78 220h-80Z"
-              fill="#f5e9b6"
-              opacity=".075"
-            />
-            <Label x={132} y={205} sub="SCRANTON · 2F">
-              입구
-            </Label>
-            <Label x={385} y={115} sub="MICHAEL’S OFFICE">
-              팀장실
-            </Label>
-            <Label x={805} y={115} sub="FORMER CONFERENCE ROOM">
-              대표실
-            </Label>
-            <Label x={165} y={440} sub="ERIN’S DESK">
-              리셉션 · 경리
-            </Label>
-            <Label x={630} y={390} sub="SALES & DEVELOPMENT">
-              THE BULLPEN
-            </Label>
-            <Label x={220} y={750} sub="ANGELA · KEVIN · OSCAR">
-              ACCOUNTING
-            </Label>
-            <Label x={610} y={847} sub="MEREDITH · CREED">
-              ANNEX
-            </Label>
-            <Label x={945} y={860} sub="DARRYL’S OFFICE">
-              포커스 룸
-            </Label>
-            <g opacity=".6" stroke="#e3d6ae" fill="none" strokeWidth="2">
-              <path d="M95 300v-80q85 0 85 80M450 330v-80q85 0 85 80M655 330v-80q-85 0-85 80M950 815v-80q90 0 90 80" />
-            </g>
-            <rect x="100" y="635" width="130" height="37" fill="#48666a" />
-            <text x="165" y="659" textAnchor="middle" className="welcome-mat">
-              WELCOME
-            </text>
+            <RoomSurfaces id={id}/>
             {target && (
               <g className="walk-target">
                 <ellipse
@@ -1019,11 +853,12 @@ export default function OfficeScene({
               textAnchor="middle"
               className="scranton-caption"
             >
-              THE OFFICE · YOUR TEAM, YOUR LITTLE WORLD
+              PIXEL OFFICE
             </text>
           </svg>
           {stations.map(({ point: seatPoint, seat, position, label }) => {
             const m = members.find((m) => m.seat === seat);
+            if(m && away.has(m.id))return null;
             const pose = m ? poses.get(m.id) : undefined;
             const point = pose?.point || (m && ["working", "handoff", "onboarding"].includes(m.status) ? workSeat(seat) : seatPoint);
             const health = m ? workHealth(m, workNow) : null;
@@ -1096,7 +931,7 @@ export default function OfficeScene({
                   onClick={() => onSelect(m.id)}
                 >
                   <strong>{m.name}</strong>
-                  <span title={m.role}>{m.role}</span>
+                  <span title={m.role}>{m.roleProfile?.id === 'qa' ? 'QA' : m.role}</span>
                 </button>
               </div>
             ) : (
@@ -1128,7 +963,7 @@ export default function OfficeScene({
               </button>
             );
           })}
-          {department && (
+          {department && !meeting && (
             <div
               className="owner-station refined-owner"
               style={{
@@ -1150,12 +985,48 @@ export default function OfficeScene({
             </div>
           )}
 
+          {department&&<div className="focus-meeting-control">
+            {onVenture&&!meeting?.ventureId&&<button type="button" className="meeting-button venture-launch" onClick={onVenture} disabled={!!meeting}><Lightbulb size={13}/>{VENTURE_NAME}</button>}
+            <MeetingButton venue="focus" meeting={meeting} onClick={()=>{
+              if(!meeting){
+                cancelAnimationFrame(frameRef.current);
+                routeRef.current=[];setMoving(false);setTarget(undefined);setEntering(false);
+              }
+              onMeeting(playerRef.current,new Map([...poses].map(([id,pose])=>[id,pose.point])));
+            }}/>
+          </div>}
+          {onVentureCabinet&&<button type="button" className="manager-team-cabinet venture-cabinet-prop" onClick={onVentureCabinet}
+            aria-label="신사업 본부 아이디어 캐비닛 열기" title="보관된 신사업 아이디어">
+            <svg viewBox="0 0 65 85" aria-hidden="true" shapeRendering="crispEdges">
+              <rect x="4" y="4" width="60" height="80" fill="#33483d44"/>
+              <rect width="60" height="80" fill="#726646"/>
+              <path d="M5 6h50v31H5zM5 42h50v31H5z" fill="#b3a075" stroke="#dacb9f" strokeWidth="2"/>
+              <path d="M23 14h15M23 50h15" stroke="#f2e5b9" strokeWidth="3"/>
+            </svg>
+            <span>아이디어<br/>캐비닛</span>
+          </button>}
           {department && <button className="executive-memo manager-todo" style={{left:`${285 / WORLD * 100}%`,top:`${285 / WORLD * 100}%`}} onClick={onTodo}><StickyNote size={12}/>To-Do</button>}
           {department && <button className="executive-memo erin-memo" style={{ left: `${(190 / WORLD) * 100}%`, top: `${(700 / WORLD) * 100}%` }} onClick={onErinNote}><StickyNote size={12} />에린 메모</button>}
+          {department&&<button className="executive-memo accountant-guidelines" style={{left:`${320/WORLD*100}%`,top:`${520/WORLD*100}%`}} onClick={onAccountantGuidelines} aria-label="경리 지침 열기" title="Office 프로젝트 AGENTS.md"><StickyNote size={11}/>경리 지침</button>}
           {department && <button className="journal-cabinet" style={{ left: `${1025/WORLD*100}%`, top: `${430/WORLD*100}%`, width: `${48/WORLD*100}%`, height: `${120/WORLD*100}%` }} onClick={onJournal} aria-label="캐비닛 업무일지 열기" title="팀원별 업무일지"><span>업무일지</span></button>}
+          {department&&<button className="manager-team-cabinet" style={{left:`${475/WORLD*100}%`,top:`${88/WORLD*100}%`,width:`${65/WORLD*100}%`,height:`${102/WORLD*100}%`}} onClick={onTeamJournal} aria-label="팀장실 팀 업무일지 열기" title="팀 업무 지시·보고서 보관함">
+            <svg viewBox="0 0 65 102" aria-hidden="true" shapeRendering="crispEdges"><rect x="4" y="4" width="61" height="98" fill="#33483d44"/><rect width="61" height="98" fill="#74857b"/><path d="M4 4h53v88H4Z" fill="#b6c0ab"/><path d="M6 7h49v24H6ZM6 35h49v24H6ZM6 63h49v29H6Z" fill="#929f8b" stroke="#d7ddc7" strokeWidth="2"/><path d="M25 15h12M25 43h12M25 71h12" stroke="#e9e9d5" strokeWidth="3"/></svg><span>팀 업무<br/>일지</span>
+          </button>}
+          {department && <button className="department-guidelines-board" style={{left:`${972/WORLD*100}%`,top:`${335/WORLD*100}%`,width:`${100/WORLD*100}%`,height:`${90/WORLD*100}%`}} onClick={onGuidelines} aria-label={`${department.name} 부서 지침 게시판 열기`} title="부서 지침 · AGENTS.md">
+            <svg viewBox="0 0 100 90" aria-hidden="true" shapeRendering="crispEdges"><rect x="3" y="4" width="97" height="86" fill="#33483d44"/><rect width="96" height="86" fill="#37474e"/><rect x="4" y="4" width="88" height="78" fill="#9fb7b7"/><path d="M8 12h80M8 73h80M12 8v70M84 8v70" stroke="#758b91" strokeWidth="2"/><rect x="14" y="15" width="30" height="38" fill="#e5eff0"/><rect x="52" y="12" width="29" height="37" fill="#f9fafb"/><path d="M20 27h18M20 34h16M20 41h18M58 25h17M58 32h15M58 39h17" stroke="#a8ae94" strokeWidth="2"/><rect x="26" y="12" width="5" height="6" fill="#a95141"/><rect x="64" y="9" width="5" height="6" fill="#587c7a"/></svg>
+            <span>부서 지침</span>
+          </button>}
           {department && <button className="executive-memo" style={{ left: "59%", top: "23%" }} onClick={onOwner}><StickyNote size={12} />대표실 메모</button>}
+          {department&&deskBlocks.map(block=>{
+            const name=deskBlockNames(department.deskBlockNames)[block.id];
+            return <button key={block.id} className={`desk-block-nameplate ${name?'named':'unnamed'}`} data-desk-block={block.id} style={{left:`${block.x/WORLD*100}%`,top:`${block.y/WORLD*100}%`,width:`${block.w/WORLD*100}%`,height:`${block.h/WORLD*100}%`}} onClick={()=>onDeskBlocks(block.id)} aria-label={`${block.label} 이름 편집`} title={name?`${block.label} · ${name} · 눌러서 수정`:`${block.label} 이름 입력`}><span>{name||'팀 이름 입력'}</span></button>;
+          })}
         </div>
       </div>
+      {department&&compactBlocks&&<div className="desk-block-legend" aria-label="팀 이름 목록">{deskBlocks.map(block=>{
+        const name=deskBlockNames(department.deskBlockNames)[block.id];
+        return <button key={block.id} className={`desk-block-nameplate in-legend ${name?'named':'unnamed'}`} data-team-legend={block.id} onClick={()=>onDeskBlocks(block.id)} aria-label={`${block.label} 이름 편집`} title={`${block.label} · ${name||'팀 이름 입력'}`}><span>{name||'팀 이름 입력'}</span></button>;
+      })}</div>}
     </div>
   );
 }

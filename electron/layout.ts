@@ -82,7 +82,6 @@ export const desks: (Rect & {
   { x: 280, y: 810, w: 70, h: 140, seat: 10, vertical: true },
   { x: 530, y: 890, w: 75, h: 140, seat: 11, vertical: true },
   { x: 615, y: 890, w: 75, h: 140, seat: 12, vertical: true },
-  { x: 875, y: 900, w: 150, h: 70 },
 ];
 export type WorkFacing = "back" | "front" | "left" | "right";
 // Match the desk edge nearest each assigned chair. Coordinates are shared by
@@ -117,7 +116,9 @@ export const walls: Rect[] = [
   { x: 40, y: 700, w: 40, h: 10 },
   { x: 80, y: 710, w: 10, h: 370 },
 ];
+export const focusMeetingIsland: Rect = { x: 842, y: 909, w: 194, h: 89 };
 export const furnishings: Rect[] = [
+  focusMeetingIsland,
   { x: 100, y: 490, w: 150, h: 45 },
   { x: 250, y: 490, w: 35, h: 175 }, // L reception
   { x: 55, y: 365, w: 44, h: 100 }, // waiting sofa

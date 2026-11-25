@@ -3,7 +3,12 @@ import { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeImage } from "e
 import path from "node:path";
 import { CodexClient, findCodex } from "./codex";
 import { Office } from "./office";
+import { ConversationFeed, officeView } from "./office-view";
+import type { OfficeProgress, Snapshot, UsageSnapshot } from "./types";
 
+// Only isolated test launches opt in; normal Office windows keep their behavior.
+const backgroundTest = process.env.PIXEL_OFFICE_TEST_BACKGROUND === '1' && !!process.env.PIXEL_OFFICE_DATA;
+if (backgroundTest && process.platform === 'darwin') app.setActivationPolicy('prohibited');
 app.setName("Pixel Office");
 app.setAboutPanelOptions({
   applicationName: "Pixel Office",
@@ -17,6 +22,14 @@ let office: Office;
 let client: CodexClient;
 let connecting = false;
 let quitting = false;
+const conversation = new ConversationFeed();
+const messages = (id: string) =>
+  (office.state.members.find(member => member.id === id) ||
+   office.state.archives.find(member => member.id === id))?.messages || [];
+function sendConversation(updatedIds?: ReadonlySet<string>) {
+  const patch = conversation.update(messages, updatedIds);
+  if (patch) window?.webContents.send("office:conversation", patch);
+}
 
 async function connect() {
   if (connecting || office.isBusy())
@@ -61,6 +74,10 @@ function handle(channel: string, callback: (...args: any[]) => any) {
 
 async function createWindow() {
   window = new BrowserWindow({
+    show: !backgroundTest,
+    focusable: !backgroundTest,
+    skipTaskbar: backgroundTest,
+    paintWhenInitiallyHidden: true,
     width: 1510,
     height: 980,
     minWidth: 640,
@@ -74,6 +91,7 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: !backgroundTest,
     },
   });
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -103,6 +121,7 @@ async function createWindow() {
     }
   });
   window.on("closed", () => {
+    conversation.clear();
     window = null;
   });
   if (process.env.PIXEL_OFFICE_DEV)
@@ -113,6 +132,7 @@ async function createWindow() {
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
+    if (backgroundTest) return;
     if (window?.isMinimized()) window.restore();
     window?.focus();
   });
@@ -122,9 +142,20 @@ else {
     office = new Office(app.getPath("userData"), client, undefined,
       localPackage.officeProject || path.resolve(__dirname, ".."));
     office.startSessionObserver(new DesktopThreadObserver(process.env.PIXEL_OFFICE_DESKTOP_IPC));
-    office.on("change", (snapshot) =>
-      window?.webContents.send("office:changed", snapshot),
-    );
+    office.on("change", (snapshot: Snapshot) => {
+      window?.webContents.send("office:view-changed", officeView(snapshot));
+      sendConversation();
+    });
+    office.on("stream", (progress: OfficeProgress) => {
+      window?.webContents.send("office:progress", progress);
+      sendConversation(new Set(progress.map(item => item.id)));
+    });
+    office.on("usage", (usage: UsageSnapshot) => window?.webContents.send("office:usage", usage));
+    handle("office:view", () => officeView(office.snapshot()));
+    handle("office:watchConversation", (id, token) => conversation.open(id, token, messages(id)));
+    handle("office:unwatchConversation", token => conversation.close(token));
+    handle("office:readConversation", id => messages(id));
+    handle("office:readHandoff", id => office.getHandoff(id));
     handle("office:snapshot", () => office.snapshot());
     handle("office:folder", async () => {
       const result = await dialog.showOpenDialog(window!, {
@@ -151,6 +182,12 @@ else {
     );
     handle("office:deleteDepartment", (id) => office.deleteDepartment(id));
     handle("office:setErinNote", (text) => office.setErinNote(text));
+    handle('office:setSharedNote',(text,base)=>office.setSharedNote(text,base));
+    handle('office:hireLoungeGuard',appearance=>office.hireLoungeGuard(appearance));
+    handle('office:setLoungeGuardLocation',(id,point)=>office.setLoungeGuardLocation(id,point));
+    handle('office:acknowledgeLoungeCompletions',ids=>office.acknowledgeLoungeCompletions(ids));
+    handle('office:setComposerHeight',(id,height)=>office.setComposerHeight(id,height));
+    handle('office:setDeskBlockNames',(id,names,base)=>office.setDeskBlockNames(id,names,base));
     handle("office:setDepartmentNote", (id, text) =>
       office.setDepartmentNote(id, text),
     );
@@ -177,6 +214,8 @@ else {
           roleProfileId,
         ),
     );
+    handle("office:appointManager", id => office.appointManager(id));
+    handle("office:setManagerRole", (id, role, roleProfileId) => office.setManagerRole(id, role, roleProfileId));
     handle("office:setModel", (id, model) => office.setModel(id, model));
     handle("office:setReasoningEffort", (id, effort) => office.setReasoningEffort(id, effort));
     handle("office:setAccess", (id, access) => office.setAccess(id, access));
@@ -185,9 +224,15 @@ else {
     handle("office:startTeam", (id, threshold, request) => office.startTeam(id, threshold, request));
     handle("office:instructTeam", (id, text) => office.instructTeam(id, text));
     handle("office:stopTeam", id => office.stopTeam(id));
+    handle("office:startVenture", request => office.startVenture(request));
+    handle("office:stopVenture", id => office.stopVenture(id));
     handle("office:roleProfiles", () => office.roleProfiles());
     handle("office:saveRoleProfile", (id, text, base) => office.saveRoleProfile(id, text, base));
     handle("office:readDepartmentTodo", id => office.readDepartmentTodo(id));
+    handle("office:readDepartmentGuidelines", id => office.readDepartmentGuidelines(id));
+    handle("office:saveDepartmentGuidelines", (id, text, base) => office.saveDepartmentGuidelines(id, text, base));
+    handle("office:readAccountantGuidelines", () => office.readAccountantGuidelines());
+    handle("office:saveAccountantGuidelines", (text, base) => office.saveAccountantGuidelines(text, base));
     handle("office:saveDepartmentTodo", (id, text, base) => office.saveDepartmentTodo(id, text, base));
     handle("office:readWorkLog", (id, logId) => office.readWorkLog(id, logId));
     handle("office:acknowledgeWorkResults", (id, resultIds) => office.acknowledgeWorkResults(id, resultIds));
@@ -204,6 +249,7 @@ else {
       const m = office.member(id);
       if (office.connection.status !== "connected")
         throw new Error("Codex 연결을 확인해 주세요.");
+      if (m.ventureMeetingId) throw new Error("신사업 발굴 회의에 참여 중입니다.");
       if (m.teamRunId)throw new Error("팀 업무 참여 중입니다. 팀 업무 설정에서 중지해 주세요.");
       if (!["idle", "error"].includes(m.status))
         throw new Error("진행 중인 업무를 먼저 마쳐 주세요.");
@@ -216,6 +262,7 @@ else {
       const m = office.member(id);
       if (office.connection.status !== "connected")
         throw new Error("Codex 연결을 확인해 주세요.");
+      if (m.ventureMeetingId) throw new Error("신사업 발굴 회의에 참여 중입니다.");
       if (m.teamRunId)throw new Error("팀 업무 참여 중입니다. 팀 업무 설정에서 중지해 주세요.");
       if (!["idle", "error"].includes(m.status))
         throw new Error("진행 중인 업무를 먼저 마쳐 주세요.");
@@ -231,6 +278,7 @@ else {
       const m = office.member(id);
       if (office.connection.status !== "connected")
         throw new Error("Codex 연결을 확인해 주세요.");
+      if (m.ventureMeetingId) throw new Error("신사업 발굴 회의에 참여 중입니다.");
       if (m.teamRunId)throw new Error("팀 업무 참여 중입니다. 팀 업무 설정에서 중지해 주세요.");
       if (!["idle", "error"].includes(m.status))
         throw new Error("진행 중인 업무를 먼저 마쳐 주세요.");
@@ -320,6 +368,7 @@ else {
         void office.refreshUsage();
     });
     app.on("activate", () => {
+      if (backgroundTest) return;
       if (!window) void createWindow();
     });
   });

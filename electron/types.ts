@@ -36,6 +36,13 @@ export interface Message {
   phase?: MessagePhase;
   attachments?: Attachment[];
 }
+export interface ConversationPatch {
+  token: number;
+  revision: number;
+  length: number;
+  entries: { index: number; message: Message }[];
+}
+export type OfficeProgress = { id: string; progress: Member['progress'] }[];
 export interface Handoff {
   managed?: boolean;
   projectPath?: string;
@@ -62,6 +69,7 @@ export interface ChatSize {
 export interface WorkLog {
   id: string;
   request: string;
+  prompt?: string;
   startedAt: number;
   finishedAt?: number;
   readAt?: number;
@@ -69,6 +77,14 @@ export interface WorkLog {
   items: string[];
 }
 export interface RoleProfile { id: string; name: string; path: string; text: string; }
+export interface WorkHistoryItem {
+  id: string;
+  at: number;
+  title: string;
+  status: string;
+  source: 'personal' | 'team' | 'conversation' | 'manager';
+  result?: string;
+}
 export interface ExternalSession {
   state: 'working' | 'idle' | 'unknown';
   label: string;
@@ -81,10 +97,12 @@ export interface WorkResult {
   summary: string;
 }
 export interface Member {
+  composerHeight?: number;
   workResults?: WorkResult[];
   externalSession?: ExternalSession;
   roleProfile?: RoleProfile;
   teamRunId?: string;
+  ventureMeetingId?: string;
   workLogs?: WorkLog[];
   progress?: import("./progress").WorkProgress;
   queuedMessage?: string; // Legacy saves, migrated on load.
@@ -117,6 +135,8 @@ export interface Member {
   hasOnboarded?: boolean;
 }
 export interface Department {
+  deskBlockNames?:Partial<import('./desk-blocks').DeskBlockNames>;
+  todoStorage?: 'department';
   id: string;
   name: string;
   projectPath: string;
@@ -138,6 +158,10 @@ export interface Activity {
   departmentId?: string;
 }
 export interface OfficeState {
+  ventureMeetings?: import('./venture-types').VentureMeeting[];
+  loungeGuard?: LoungeGuard;
+  loungeCompletions?: LoungeCompletion[];
+  sharedNote?: {text:string;updatedAt:number|null};
   workspaceLayout?: WorkspaceLayout;
   attachments?: Attachment[];
   teamRuns?: TeamRun[];
@@ -151,6 +175,23 @@ export interface OfficeState {
   erinId?: string;
   erinNote?: { text: string; updatedAt: number | null };
   officeProject?: string;
+}
+export interface LoungeGuard {
+  id:string;
+  name:string;
+  appearance:Appearance;
+  location:{x:number;y:number};
+  hiredAt:number;
+}
+export interface LoungeCompletion {
+  id:string;
+  at:number;
+  memberId:string;
+  memberName:string;
+  departmentId:string;
+  departmentName:string;
+  summary:string;
+  source:'personal'|'team'|'manager';
 }
 export interface ModelInfo {
   id: string;
@@ -240,7 +281,7 @@ export interface TeamRun {
   departmentId: string;
   managerId: string;
   managerName: string;
-  members: {id:string;name:string;role:string;persona?:string;access?:AccessLevel}[];
+  members: {id:string;name:string;role:string;persona?:string;access?:AccessLevel;workHistory?:WorkHistoryItem[];workHistoryTotal?:number}[];
   request: string;
   stopRemaining?: number;
   orchestration?: 'manager';
@@ -254,6 +295,7 @@ export interface TeamRun {
   reason?: string;
   reportPath?: string;
   todoText: string;
+  todoPath?: string;
   tasks: TeamTask[];
   events: TeamEvent[];
 }

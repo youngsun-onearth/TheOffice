@@ -1,6 +1,6 @@
 // Uses real Codex usage in a temporary office. --existing-history forks Erin's
 // history for regression coverage; it never resumes or sends to the real thread.
-const { _electron: electron } = require('playwright');
+const { _electron: electron } = require('./test-electron.cjs');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),crypto=require('node:crypto');
 const {CodexClient,findCodex}=require('../dist-electron/codex');
 const {memberInstructions}=require('../dist-electron/instructions');

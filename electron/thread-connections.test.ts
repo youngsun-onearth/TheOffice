@@ -23,9 +23,9 @@ async function until(condition: () => boolean) {
   for (let i = 0; i < 300; i++) {if (condition()) return; await pause(2);}
   throw new Error('connection test wait timeout');
 }
-function fixture(t: TestContext) {
+function fixture(t: TestContext, timing: {deadlineMs?: number; maxAttempts?: number} = {}) {
   const transport = new Transport();
-  const connector = new ThreadConnections(transport, {slowMs: 10, pollMs: 5, probeMs: 10});
+  const connector = new ThreadConnections(transport, {slowMs: 10, pollMs: 5, probeMs: 10, deadlineMs: 1000, ...timing});
   t.after(() => connector.reset());
   return {transport, connector};
 }
@@ -138,4 +138,90 @@ test('an unsubscribe timeout cannot authorize work from a stale resume response'
   await until(() => transport.calls.some(call => call.method === 'thread/unsubscribe'));await pause();assert.equal(commits,0);
   transport.emit('notification',{method:'thread/closed',params:{threadId:'existing'}});
   await waiting;assert.equal(commits,1);assert.equal(resumes,2);
+});
+
+test('unresponsive resume and reads end the work, cap probes and quarantine duplicate requests until late recovery', async t => {
+  const {transport, connector} = fixture(t, {deadlineMs: 65});
+  const original = deferred<any>(); let commits = 0;
+  const events: any[] = []; transport.on('connection-diagnostic', event => events.push(event));
+  transport.handle = async (method, params) => {
+    if (method === 'thread/resume') return params.threadId === 'existing' ? original.promise : {thread:{id:'other'}};
+    throw new CodexRequestTimeout(method);
+  };
+  await assert.rejects(connector.connect('a','existing',{},() => commits++,() => {}), /세션 연결 대기 한도/);
+  assert.equal(commits,0);
+  assert.equal(transport.calls.filter(c => c.method === 'thread/read').length,3);
+  assert.equal(transport.calls.filter(c => c.method === 'thread/unsubscribe').length,0,'unknown activity cannot authorize unload');
+  await assert.rejects(connector.connect('a','existing',{},() => commits++,() => {}), /세션 연결 대기 한도/);
+  assert.equal(transport.calls.filter(c => c.method === 'thread/resume').length,1);
+  assert.deepEqual(await connector.connect('b','other',{},() => {},() => {}),{thread:{id:'other'}});
+  original.resolve(connected); await until(() => commits === 1);
+  assert.ok(events.some(e => e.event === 'connection-stalled'));
+  assert.ok(events.some(e => e.event === 'connection-ready-late'));
+});
+
+test('active sessions stay untouched when the connection deadline expires', async t => {
+  const {transport, connector} = fixture(t, {deadlineMs: 45});
+  const original = deferred<any>(); let commits = 0;
+  transport.handle = async method => method === 'thread/resume' ? original.promise : {thread:{status:{type:'active'}}};
+  await assert.rejects(connector.connect('a','existing',{},() => commits++,() => {}), /세션 연결 대기 한도/);
+  await pause(15);
+  assert.equal(transport.calls.filter(c => c.method === 'thread/unsubscribe' || c.method === 'turn/interrupt').length,0);
+  original.resolve(connected); await until(() => commits === 1);
+});
+
+test('a confirmed closure releases quarantine even if the original resume never responds', async t => {
+  const {transport, connector} = fixture(t, {deadlineMs: 50});let commits=0;
+  transport.handle = async method => {
+    if(method==='thread/resume')return new Promise(()=>{});
+    throw new CodexRequestTimeout(method);
+  };
+  await assert.rejects(connector.connect('a','existing',{},()=>commits++,()=>{}),/세션 연결 대기 한도/);
+  transport.emit('notification',{method:'thread/closed',params:{threadId:'existing'}});
+  await pause();transport.handle=async()=>connected;
+  await connector.connect('a','existing',{},()=>commits++,()=>{});
+  assert.equal(commits,1);
+  assert.equal(transport.calls.filter(c=>c.method==='thread/resume').length,2);
+});
+
+test('a stalled fresh start cannot create duplicate sessions and an expired unload waits for closure without replay', async t => {
+  const {transport, connector} = fixture(t, {deadlineMs: 45});
+  const original = deferred<any>(); let commits = 0;
+  transport.handle = async () => original.promise;
+  await assert.rejects(connector.connect('fresh',undefined,{},() => commits++,() => {}), /세션 연결 대기 한도/);
+  await assert.rejects(connector.connect('fresh',undefined,{},() => commits++,() => {}), /세션 연결 대기 한도/);
+  assert.equal(transport.calls.length,1);
+  original.resolve({thread:{id:'new'}}); await until(() => commits === 1);
+
+  const stale = deferred<any>(); let resumes = 0;
+  transport.handle = async method => {
+    if (method === 'thread/resume') {resumes++; return stale.promise;}
+    if (method === 'thread/unsubscribe') return {status:'unsubscribed'};
+    return {thread:{status:{type:'idle'}}};
+  };
+  await assert.rejects(connector.connect('unload','existing',{},() => commits++,() => {}), /세션 연결 대기 한도/);
+  stale.resolve(connected); await pause(); assert.equal(commits,1);
+  transport.emit('notification',{method:'thread/closed',params:{threadId:'existing'}});
+  await pause(); assert.equal(resumes,1); assert.equal(commits,1);
+  transport.handle = async () => connected;
+  await connector.connect('unload','existing',{},() => commits++,() => {});
+  assert.equal(commits,2);
+});
+
+test('repeated explicit resume errors and repeated unloads have a bounded retry count', async t => {
+  const {transport, connector} = fixture(t);
+  transport.handle = async () => {throw new CodexRequestTimeout('thread/resume');};
+  await assert.rejects(connector.connect('a','existing',{},() => {},() => {}), /3회/);
+  assert.equal(transport.calls.length,3);
+  transport.calls=[];
+  transport.handle = async method => {
+    if (method === 'thread/resume') return new Promise(() => {});
+    if (method === 'thread/read') return {thread:{status:{type:'idle'}}};
+    if (method === 'thread/unsubscribe') {
+      transport.emit('notification',{method:'thread/closed',params:{threadId:'existing'}});
+      return {status:'unsubscribed'};
+    }
+  };
+  await assert.rejects(connector.connect('b','existing',{},() => {},() => {}), /3회/);
+  assert.equal(transport.calls.filter(c => c.method === 'thread/resume').length,3);
 });

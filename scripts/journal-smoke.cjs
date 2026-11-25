@@ -1,4 +1,4 @@
-const { _electron: electron } = require("playwright"),
+const { _electron: electron } = require("./test-electron.cjs"),
   fs = require("node:fs"),
   path = require("node:path"),
   os = require("node:os"),
@@ -37,7 +37,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
       codexPath: stub,
     }),
   );
-  const env = { ...process.env, PIXEL_OFFICE_DATA: data };
+  const env = { ...process.env, PIXEL_OFFICE_DATA: data, PIXEL_OFFICE_DESKTOP_IPC: path.join(root,"unused.sock") };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = await electron.launch({ executablePath: process.env.OFFICE_TEST_APP, args: process.env.OFFICE_TEST_APP ? [] : ["."], env });
   try {
@@ -50,7 +50,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     },project);
     await stateWhen(page,s=>s.state.members.every(m=>!m.journey));
     await page.locator('.department-item').filter({hasText:'업무일지 부서'}).click();
-    for(const text of ['첫 번째 요청','두 번째 요청']){
+    const fullPrompt='두 번째 요청\n\n# 상세 요청\n'+'줄바꿈과 긴 본문을 그대로 보존합니다. '.repeat(30)+'\n프롬프트 마지막 문장';
+    for(const text of ['첫 번째 요청',fullPrompt]){
       await page.evaluate(({id,text})=>window.office.send(id,text),{id:data.m.id,text});
       await stateWhen(page,s=>s.state.members.find(m=>m.id===data.m.id).status==='working');
       fs.writeFileSync(path.join(root,'resume'),'yes');
@@ -69,6 +70,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     await stateWhen(page,s=>!!s.state.members.find(m=>m.id===data.m.id).workLogs[1].readAt);
     assert.match(await dialog.locator('nav').innerText(),/미확인 1건/);
     assert.match(await dialog.innerText(),/새로운 진행을 확인했습니다/);
+    assert.equal(await dialog.locator('.journal-entry').first().locator('pre').textContent(),fullPrompt);
+    const snapshot=await page.evaluate(()=>window.office.snapshot());
+    assert.equal(snapshot.state.members.find(m=>m.id===data.m.id).workLogs[1].prompt,fullPrompt);
     await page.waitForTimeout(250);
     await page.screenshot({path:'.test-artifacts/journal-cabinet-ui.png'});
     await page.getByRole('button',{name:'업무일지 닫기'}).click();

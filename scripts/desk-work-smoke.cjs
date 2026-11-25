@@ -1,4 +1,4 @@
-const { _electron: electron } = require("playwright"),
+const { _electron: electron } = require("./test-electron.cjs"),
   fs = require("node:fs"),
   path = require("node:path"),
   os = require("node:os"),
@@ -22,7 +22,7 @@ async function stateWhen(page, predicate) {
     stub,
     `#!/usr/bin/env node
 const control=${JSON.stringify(root)};const fs=require('node:fs');const readline=require('node:readline');const send=x=>process.stdout.write(JSON.stringify(x)+'\\n');
-readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;let result={};if(m.method==='model/list')result={data:[{id:'test',model:'test',displayName:'Test',isDefault:true}],nextCursor:null};if(m.method==='account/read')result={account:{type:'chatgpt',email:'test@local'}};if(m.method==='account/rateLimits/read')result={};if(m.method==='thread/start')result={thread:{id:'test-thread-'+Math.random().toString(36).slice(2)}};if(m.method==='turn/start'&&m.params.input[0].text.startsWith('당신은 새로 입사한 팀원')){send({id:m.id,result:{turn:{id:'onboarding'}}});setTimeout(()=>send({method:'turn/completed',params:{threadId:m.params.threadId,turn:{id:'onboarding',status:'completed'}}}),20);return;}if(m.method==='turn/start'){result={turn:{id:'test-turn'}};let resumed=false;const ticker=setInterval(()=>{if(!resumed&&fs.existsSync(control+'/resume')){resumed=true;send({method:'item/agentMessage/delta',params:{threadId:'test-thread',turnId:'test-turn',itemId:'answer',delta:'새로운 진행을 확인했습니다.'}});}if(fs.existsSync(control+'/finish')){clearInterval(ticker);send({method:'turn/completed',params:{threadId:'test-thread',turn:{id:'test-turn',status:'completed'}}});}},50);}send({id:m.id,result});});
+readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;let result={};if(m.method==='model/list')result={data:[{id:'test',model:'test',displayName:'Test',isDefault:true}],nextCursor:null};if(m.method==='account/read')result={account:{type:'chatgpt',email:'test@local'}};if(m.method==='account/rateLimits/read')result={};if(m.method==='thread/start')result={thread:{id:'test-thread-'+Math.random().toString(36).slice(2)}};if(m.method==='turn/start'&&m.params.input[0].text.startsWith('당신은 새로 입사한 팀원')){send({id:m.id,result:{turn:{id:'onboarding'}}});setTimeout(()=>send({method:'turn/completed',params:{threadId:m.params.threadId,turn:{id:'onboarding',status:'completed'}}}),20);return;}if(m.method==='turn/start'){result={turn:{id:'test-turn'}};let resumed=false;const ticker=setInterval(()=>{if(!resumed&&fs.existsSync(control+'/resume')){resumed=true;send({method:'item/agentMessage/delta',params:{threadId:m.params.threadId,turnId:'test-turn',itemId:'answer',delta:'새로운 진행을 확인했습니다.'}});}if(fs.existsSync(control+'/finish')){clearInterval(ticker);send({method:'turn/completed',params:{threadId:m.params.threadId,turn:{id:'test-turn',status:'completed'}}});}},50);}send({id:m.id,result});});
 `,
     { mode: 0o755 },
   );
@@ -84,5 +84,12 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     assert.equal(points.length,13);
     await page.locator('.office-scene').screenshot({path:'.test-artifacts/actual-desk-work.png'});
     console.log('PASS: 13 generated working sprites, four seat directions, alternating raster frames, reduced motion, no added desks');
-  } finally { await app.close(); }
+  } finally {
+    fs.writeFileSync(path.join(root, 'finish'), '');
+    try {
+      await stateWhen(await app.firstWindow(), state => state.state.members.every(member => ['idle', 'error'].includes(member.status)));
+    } finally {
+      await app.close();
+    }
+  }
 })().catch(e=>{console.error(e);process.exitCode=1;});

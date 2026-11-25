@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Office } from "./office";
+import {deskBlockNames} from './desk-blocks';
 
 class FakeCodex extends EventEmitter {
   requests: { method: string; params: any }[] = [];
@@ -105,6 +106,21 @@ async function fixture() {
   const m = office.hire(d.id, "하늘", "개발자", "one");
   return { office, transport, d, m, project, dir };
 }
+test('desk island names are department-scoped even for a shared project and persist with conflict protection',async()=>{
+  const {office,transport,d,m,dir,project}=await fixture(),other=office.createDepartment('같은 프로젝트의 다른 부서',project),blank=deskBlockNames();
+  const first={...blank,'central-west':'프론트엔드','central-east':'백엔드'};
+  const second={...blank,'south-center':'디자인'};
+  const before=JSON.stringify(m),calls=transport.requests.length;
+  office.setDeskBlockNames(d.id,first,blank);office.setDeskBlockNames(other.id,second,blank);
+  assert.deepEqual(d.deskBlockNames,first);assert.deepEqual(other.deskBlockNames,second);
+  assert.throws(()=>office.setDeskBlockNames(d.id,{...first,'central-east':'덮어쓰기'},blank),/변경되었습니다/);
+  assert.throws(()=>office.setDeskBlockNames(d.id,{...first,'central-east':'가'.repeat(21)},first),/20자/);
+  assert.deepEqual(d.deskBlockNames,first);assert.equal(JSON.stringify(m),before);assert.equal(transport.requests.length,calls);
+  office.setDeskBlockNames(d.id,{...first,'central-west':''},first);office.save();
+  const restored=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);
+  assert.deepEqual(restored.department(d.id).deskBlockNames,{...first,'central-west':''});
+  assert.deepEqual(restored.department(other.id).deskBlockNames,second);
+});
 test("departments validate folders; independent workers retain their assigned cwd and model", async () => {
   const { office, transport, d, m, project } = await fixture();
   assert.throws(() => office.createDepartment("잘못된 팀", "/does/not/exist"));
@@ -968,10 +984,11 @@ test('Erin records greetings and each follow-up in her shared journal without ex
 });
 
 test('selected role onboards immediately before handoff and waits without counting a work command', async()=>{
-  const {office,transport,d,project,dir}=await fixture();
+  const {office,transport,project,dir}=await fixture();
   office.state.officeProject=project;
   const handoff=path.join(project,'selected-handoff.md');writeFileSync(handoff,'이전 업무 상황: API 완료, 화면 검토 대기');
-  for(const profile of office.roleProfiles()) {
+  for(const [index, profile] of office.roleProfiles().entries()) {
+    const d=office.createDepartment(`역할 검증 ${index + 1}`,project);
     const m=office.hire(d.id,'역할 검증',profile.name,'one','project','developer',{gender:'female',style:1},handoff,undefined,undefined,profile.id);
     for(let i=0;i<500&&!m.hasOnboarded;i++)await new Promise(r=>setTimeout(r,10));
     assert.equal(m.hasOnboarded,true);assert.equal(m.status,'idle');assert.equal(m.instructionCount,0);
@@ -1041,4 +1058,146 @@ test('cancelling session preparation ends its work once and a late connection is
   await office.send(m.id,'새 업무');
   assert.equal(m.instructionCount,1);assert.equal(m.workLogs?.length,2);assert.equal(m.threadId,'existing-thread');
   assert.equal(transport.requests.filter(r=>r.method==='turn/start').length,1);
+});
+
+test('connection deadline unlocks the member, preserves queued work and reuses a late connection only for new instructions',async t=>{
+  const {office,transport,m}=await fixture();delete m.journey;m.threadId='stalled-thread';
+  let reply!:(value:any)=>void;let resumes=0;
+  const original=transport.request.bind(transport);
+  transport.request=async(method,params)=>{
+    if(method==='thread/resume'){resumes++;return new Promise(resolve=>{reply=resolve;});}
+    return original(method,params);
+  };
+  t.mock.timers.enable({apis:['setTimeout']});
+  const work=office.send(m.id,'연결 후에만 실행할 원래 지시');
+  const rejected=assert.rejects(work,/세션 연결 대기 한도/);
+  for(let i=0;i<30&&!reply;i++)await new Promise(resolve=>setImmediate(resolve));
+  office.queueMessage(m.id,'나중에 보존할 예약');
+  t.mock.timers.tick(90001);await rejected;
+  assert.equal(m.status,'error');assert.equal(m.progress,undefined);assert.equal(m.instructionCount,0);
+  assert.equal(m.workLogs?.[0].status,'failed');assert.equal(m.queuedMessages?.[0].text,'나중에 보존할 예약');
+  assert.ok(m.messages.some(msg=>msg.text==='연결 후에만 실행할 원래 지시'));
+  await assert.rejects(office.send(m.id,'늦은 연결 전의 재시도'),/세션 연결 대기 한도/);
+  assert.equal(resumes,1);
+  reply({thread:{id:'stalled-thread'}});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(m.status,'idle');assert.equal(m.error,undefined);assert.equal(m.instructionCount,0);
+  assert.equal(transport.requests.filter(r=>r.method==='turn/start').length,0);
+  office.queueMessage(m.id,undefined);t.mock.timers.reset();
+  await office.send(m.id,'새로 승인된 지시');
+  assert.equal(m.instructionCount,1);assert.equal(resumes,1);assert.equal(m.threadId,'stalled-thread');
+});
+
+test('existing departments snapshot legacy To-Do once while new departments in the same folder start independently',async()=>{
+  const {office,transport,d,project,dir}=await fixture();
+  const other=office.createDepartment('같은 폴더 부서',project);
+  delete d.todoStorage;delete other.todoStorage;
+  writeFileSync(path.join(project,'To-Do.md'),'기존 목록');office.save();
+  const restored=new Office(path.join(dir,'data'),transport,async()=>{},project);
+  const a=restored.readDepartmentTodo(d.id),b=restored.readDepartmentTodo(other.id);
+  assert.equal(a.text,'기존 목록');assert.equal(b.text,'기존 목록');assert.notEqual(a.path,b.path);
+  restored.saveDepartmentTodo(d.id,'A 전용',a.text);
+  assert.equal(restored.readDepartmentTodo(other.id).text,'기존 목록');
+  const created=restored.createDepartment('새 부서',project);
+  assert.equal(restored.readDepartmentTodo(created.id).text,'');
+  restored.saveDepartmentTodo(created.id,'신규 전용',null);
+  restored.updateDepartment(d.id,'A 이름 변경',project);
+  assert.equal(restored.readDepartmentTodo(d.id).path,a.path);
+  writeFileSync(path.join(project,'To-Do.md'),'루트 외부 수정');restored.save();
+  const reloaded=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);
+  assert.equal(reloaded.readDepartmentTodo(d.id).text,'A 전용');
+  assert.equal(reloaded.readDepartmentTodo(other.id).text,'기존 목록');
+  assert.equal(reloaded.readDepartmentTodo(created.id).text,'신규 전용');
+  assert.equal(readFileSync(path.join(project,'To-Do.md'),'utf8'),'루트 외부 수정');
+});
+
+test('department guidelines link the project file and refresh existing sessions on the next instruction',async()=>{
+  const {office,transport,d,m,project}=await fixture();delete m.journey;
+  assert.equal(office.readDepartmentGuidelines(d.id).exists,false);
+  const file=office.saveDepartmentGuidelines(d.id,'# 지침\n첫 번째 규칙',null);
+  assert.equal(file.path,path.join(realpathSync(project),'AGENTS.md'));
+  const shared=office.createDepartment('같은 프로젝트 지침',project);
+  assert.equal(office.readDepartmentGuidelines(shared.id).text,file.text);
+  await office.send(m.id,'첫 업무');const thread=m.threadId;
+  writeFileSync(file.path,'# 지침\n외부에서 갱신한 새 규칙');
+  await office.send(m.id,'두 번째 업무');
+  const turns=transport.requests.filter(r=>r.method==='turn/start');
+  assert.match(turns[0].params.input[0].text,/첫 번째 규칙/);
+  assert.match(turns[1].params.input[0].text,/외부에서 갱신한 새 규칙/);
+  assert.ok(!turns[1].params.input[0].text.includes('첫 번째 규칙'));
+  assert.equal(m.threadId,thread);assert.equal(m.instructionCount,2);
+  assert.throws(()=>office.readDepartmentGuidelines('invalid-department'),/부서/);
+});
+
+test('guidelines follow the actual work project for department members and shared Erin',async()=>{
+  const {office,transport,d,project,dir}=await fixture();
+  office.saveDepartmentGuidelines(d.id,'Office 전용 규칙',null);
+  const second=path.join(dir,'other-guideline-project');mkdirSync(second);
+  const other=office.createDepartment('다른 프로젝트 부서',second);
+  assert.equal(office.readDepartmentGuidelines(other.id).exists,false);
+  office.saveDepartmentGuidelines(other.id,'다른 프로젝트 전용 규칙',null);
+  const worker=office.hire(other.id,'부서 담당','개발','one');delete worker.journey;
+  await office.send(worker.id,'업무');
+  const erin=office.linkErin('guidelines-erin-thread',project,[]);delete erin.journey;
+  await office.send(erin.id,'Office 업무');
+  const turns=transport.requests.filter(r=>r.method==='turn/start');
+  assert.match(turns[0].params.input[0].text,/다른 프로젝트 전용 규칙/);
+  assert.ok(!turns[0].params.input[0].text.includes('Office 전용 규칙'));
+  assert.match(turns[1].params.input[0].text,/Office 전용 규칙/);
+  assert.ok(!turns[1].params.input[0].text.includes('다른 프로젝트 전용 규칙'));
+});
+
+test('full user prompts persist separately from journal summaries, including connection failures',async()=>{
+  const {office,transport,m,dir,project}=await fixture();delete m.journey;
+  const prompt='# 사용자 지시\n\n'+'긴 요구사항을 원문 그대로 보관합니다. '.repeat(20)+'\n마지막 줄';
+  await office.send(m.id,prompt);
+  assert.equal(m.workLogs![0].prompt,prompt);assert.ok(m.workLogs![0].request.length<=150);
+  const original=transport.request.bind(transport);
+  transport.request=async(method,params)=>{if(method==='thread/resume')throw new Error('연결 오류');return original(method,params);};
+  m.threadId='journal-failure-thread';
+  const failed='연결 실패 전에도 보존할 전문\n두 번째 줄';
+  await assert.rejects(office.send(m.id,failed),/연결 오류/);
+  assert.equal(m.workLogs![1].prompt,failed);assert.equal(m.workLogs![1].status,'failed');
+  office.save();const restored=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);
+  assert.deepEqual(restored.member(m.id).workLogs!.map(log=>log.prompt),[prompt,failed]);
+});
+
+test('accountant guidelines read and edit the Office project rather than the selected department project',async()=>{
+  const {office,dir,project}=await fixture();
+  const second=path.join(dir,'accountant-other-project');mkdirSync(second);
+  const other=office.createDepartment('다른 부서',second);
+  office.saveDepartmentGuidelines(other.id,'# 다른 부서 규칙',null);
+  const current=office.readAccountantGuidelines();
+  assert.equal(current.path,path.join(realpathSync(project),'AGENTS.md'));assert.equal(current.exists,false);
+  const saved=office.saveAccountantGuidelines('# 경리 Office 규칙',null);
+  assert.equal(saved.text,'# 경리 Office 규칙');assert.equal(office.readDepartmentGuidelines(other.id).text,'# 다른 부서 규칙');
+  writeFileSync(saved.path,'# 외부 수정');
+  assert.throws(()=>office.saveAccountantGuidelines('덮어쓰기',saved.text),/변경되었습니다/);
+  assert.equal(office.readAccountantGuidelines().text,'# 외부 수정');
+});
+
+test('lounge confirmation preserves concurrent completions and source journals; shared note and per-member composer height persist',async()=>{
+ const {office,m,dir,project}=await fixture();delete m.journey;
+ await office.send(m.id,'첫 구현');
+ const first=office.state.loungeCompletions!.map(i=>i.id);assert.equal(first.length,1);assert.equal(office.state.loungeCompletions![0].summary,'첫 구현');
+ await office.send(m.id,'새로 도착한 구현');office.acknowledgeLoungeCompletions(first);
+ assert.equal(office.state.loungeCompletions!.length,1);assert.equal(office.state.loungeCompletions![0].summary,'새로 도착한 구현');assert.equal(m.workLogs!.length,2);assert.equal(m.workResults!.length,2);
+ office.setSharedNote('회사 전체 메모','');assert.throws(()=>office.setSharedNote('오래된 편집',''),/변경되었습니다/);assert.throws(()=>office.setSharedNote('x'.repeat(60001),'회사 전체 메모'),/60,000/);
+ office.setComposerHeight(m.id,240);assert.throws(()=>office.setComposerHeight(m.id,600),/64~480/);assert.throws(()=>office.setComposerHeight(m.id,120.5),/64~480/);assert.throws(()=>office.acknowledgeLoungeCompletions([1] as any),/ID/);
+ office.acknowledgeLoungeCompletions(office.state.loungeCompletions!.map(i=>i.id));office.save();
+ const restored=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);
+ assert.deepEqual(restored.state.loungeCompletions,[]);assert.equal(restored.member(m.id).workLogs!.length,2);assert.equal(restored.state.sharedNote!.text,'회사 전체 메모');assert.equal(restored.member(m.id).composerHeight,240);
+});
+
+test('lounge guard hiring validates the cast, persists local appearance and click position, and never creates a Codex teammate',async()=>{
+ const {office,transport,dir,project}=await fixture();const beforeMembers=office.state.members.length,beforeRequests=transport.requests.length;
+ assert.equal(office.state.loungeGuard,undefined);
+ const hired=office.hireLoungeGuard({gender:'male',style:1});assert.equal(hired.name,'Jim Halpert');assert.deepEqual(hired.location,{x:905,y:270});
+ assert.throws(()=>office.hireLoungeGuard({gender:'male',style:9999}),/캐릭터/);
+ assert.throws(()=>office.setLoungeGuardLocation('wrong',{x:600,y:610}),/경비원/);
+ assert.throws(()=>office.setLoungeGuardLocation(hired.id,{x:850,y:200}),/빈 라운지 바닥/);
+ assert.throws(()=>office.setLoungeGuardLocation(hired.id,{x:NaN,y:100}),/빈 라운지 바닥/);
+ office.setLoungeGuardLocation(hired.id,{x:600,y:610});
+ const changed=office.hireLoungeGuard({gender:'female',style:0});assert.equal(changed.name,'Pam Beesly');assert.equal(changed.id,hired.id);assert.deepEqual(changed.location,{x:600,y:610});
+ assert.equal(office.state.members.length,beforeMembers);assert.equal(transport.requests.length,beforeRequests);assert.equal(office.state.loungeCompletions!.length,0);
+ office.save();const restored=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);assert.deepEqual(restored.state.loungeGuard,changed);
 });

@@ -1,4 +1,4 @@
-const { _electron: electron } = require("playwright");
+const { _electron: electron } = require("./test-electron.cjs");
 const { mkdtempSync, mkdirSync, writeFileSync } = require("node:fs");
 const path = require("node:path"),
   os = require("node:os"),

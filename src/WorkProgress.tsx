@@ -2,12 +2,14 @@ import { useEffect, useState } from "react";
 import { Clock3, CircleAlert } from "lucide-react";
 import type { Member } from "./api";
 import { workHealth } from "../electron/progress";
-export function useWorkClock() {
+export function useWorkClock(active = true) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [active]);
   return now;
 }
 export default function WorkProgress({

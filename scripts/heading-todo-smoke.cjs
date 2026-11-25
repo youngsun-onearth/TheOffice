@@ -1,4 +1,4 @@
-const { _electron:electron }=require('playwright');
+const { _electron:electron }=require('./test-electron.cjs');
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 async function wait(page,predicate){for(let i=0;i<900;i++){const s=await page.evaluate(()=>window.office.snapshot());if(predicate(s))return s;await page.waitForTimeout(50);}throw Error('team UI timeout');}
 (async()=>{

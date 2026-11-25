@@ -1,4 +1,13 @@
-import type { WorkLog } from './types';
+import type { WorkLog, Message } from './types';
+export function journalPrompt(log: WorkLog, messages: Message[]): string | undefined {
+  if (typeof log.prompt === 'string') return log.prompt;
+  // Old journals have only summaries. Recover only an unambiguous original
+  // user message from this work's time range; never substitute a short summary.
+  const matches = messages.filter(message => message.role === 'user' && !message.kind
+    && message.at >= log.startedAt && (log.finishedAt === undefined || message.at <= log.finishedAt)
+    && journalLine(message.text + (message.attachments?.length ? ` · 첨부 ${message.attachments.map(a=>a.name).join(', ')}` : '')) === log.request);
+  return matches.length === 1 ? matches[0].text : undefined;
+}
 export function journalLine(text: string, limit = 150) {
   const plain = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*`#>]/g, '').replace(/^\s*(?:[-+]|\d+[.)])\s*/, '').replace(/\s+/g, ' ').trim();
   return plain.length > limit ? plain.slice(0,limit-1) + '…' : plain;

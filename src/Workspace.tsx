@@ -4,6 +4,7 @@ import {
 } from 'react';
 import { Columns2, GripVertical, RotateCcw, Rows2 } from 'lucide-react';
 import type { ChatSize, WindowBounds, WorkspaceLayout } from './api';
+import {fitWorkspaceLayout} from '../electron/workspace-layout';
 
 type WindowKind = 'office' | 'side';
 type Direction = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
@@ -47,19 +48,25 @@ function defaultBounds(viewport: Viewport, sideWidth: number, sideSize?: ChatSiz
     side: { x: officeWidth + gap, y: 0, width, height: Math.max(320, Math.min(sideSize?.height || viewport.height, viewport.height)) },
   };
 }
-export default function Workspace({ layout, onChange, sideWidth, sideSize, sideFocus, sideKey, children }: {
+function measureViewport(element:HTMLDivElement):Viewport{
+  const parent=element.closest('.main-area') as HTMLElement,style=getComputedStyle(parent);
+  return {width:Math.max(300,element.clientWidth),height:Math.max(320,parent.clientHeight-parseFloat(style.paddingTop)-parseFloat(style.paddingBottom)-14),portrait:window.innerHeight>window.innerWidth};
+}
+export default function Workspace({ layout, onChange, sideWidth, sideSize, sideFocus, sideKey, fitRequest=0, children }: {
   layout?: WorkspaceLayout;
   onChange: (layout: WorkspaceLayout) => void;
   sideWidth: number;
   sideSize?: ChatSize;
   sideFocus: number;
   sideKey?: string;
+  fitRequest?:number;
   children: ReactNode;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState<Viewport>({ width: 1000, height: window.innerHeight - 76, portrait: false });
   const [draft, setDraft] = useState<WorkspaceLayout>();
   const [active, setActive] = useState<WindowKind>('office');
+  const lastFit=useRef(fitRequest);
   useLayoutEffect(() => { if (sideKey) setActive('side'); }, [sideFocus, sideKey]);
   const layoutKey = JSON.stringify(layout);
   useLayoutEffect(() => {
@@ -70,12 +77,7 @@ export default function Workspace({ layout, onChange, sideWidth, sideSize, sideF
     const element = root.current!;
     const parent = element.closest('.main-area') as HTMLElement;
     const measure = () => {
-      const style = getComputedStyle(parent);
-      const next = {
-        width: Math.max(300, element.clientWidth),
-        height: Math.max(320, parent.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - 14),
-        portrait: window.innerHeight > window.innerWidth,
-      };
+      const next = measureViewport(element);
       setViewport(previous => previous.width === next.width && previous.height === next.height && previous.portrait === next.portrait ? previous : next);
     };
     const observer = new ResizeObserver(measure);
@@ -94,6 +96,14 @@ export default function Workspace({ layout, onChange, sideWidth, sideSize, sideF
     setDraft(next);
     if (commit) onChange(next);
   };
+  useLayoutEffect(()=>{
+    if(fitRequest===lastFit.current)return;
+    lastFit.current=fitRequest;
+    const element=root.current!,current=measureViewport(element);
+    setViewport(current);
+    save(fitWorkspaceLayout(current.width,current.height),true);
+    element.closest('.main-area')!.scrollTo(0,0);
+  },[fitRequest]);
   const context: WorkspaceContextValue = {
     bounds, active, focus: setActive,
     update: (kind, next, commit) => save({ ...value, [kind]: constrain(next) }, commit),

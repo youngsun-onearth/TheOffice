@@ -1,5 +1,9 @@
 import type {
   Snapshot,
+  ConversationPatch,
+  Message,
+  OfficeProgress,
+  UsageSnapshot,
   Department,
   Member,
   AccessLevel,
@@ -31,19 +35,41 @@ export type {
   TeamRun,
   RoleProfile,
   UsageSnapshot,
+  LoungeGuard,
   UsageBucket,
   UsageWindow,
 } from "../electron/types";
 export interface TodoFile { path: string; text: string; exists: boolean; }
+export interface GuidelinesFile { path: string; text: string; exists: boolean; }
 export interface OfficeAPI {
+  startVenture(request:import('../electron/venture-types').VentureRequest):Promise<string>;
+  stopVenture(id:string):Promise<void>;
+  setDeskBlockNames(id:string,names:import('../electron/desk-blocks').DeskBlockNames,base:import('../electron/desk-blocks').DeskBlockNames):Promise<void>;
+  hireLoungeGuard(appearance:Appearance):Promise<import('../electron/types').LoungeGuard>;
+  setLoungeGuardLocation(id:string,point:{x:number;y:number}):Promise<void>;
+  setSharedNote(text:string,base:string):Promise<void>;
+  acknowledgeLoungeCompletions(ids:string[]):Promise<void>;
+  setComposerHeight(id:string,height:number):Promise<void>;
   startTeam(managerId: string, stopRemaining: number | undefined, request: string): Promise<string>;
   instructTeam(id: string, text: string): Promise<void>;
   stopTeam(id: string): Promise<void>;
   roleProfiles(): Promise<RoleProfile[]>;
   saveRoleProfile(id: string, text: string, base: string): Promise<RoleProfile>;
   readDepartmentTodo(id: string): Promise<TodoFile>;
+  readDepartmentGuidelines(id: string): Promise<GuidelinesFile>;
+  saveDepartmentGuidelines(id: string, text: string, base: string | null): Promise<GuidelinesFile>;
+  readAccountantGuidelines(): Promise<GuidelinesFile>;
+  saveAccountantGuidelines(text: string, base: string | null): Promise<GuidelinesFile>;
   saveDepartmentTodo(id: string, text: string, base: string | null): Promise<TodoFile>;
   snapshot(): Promise<Snapshot>;
+  view(): Promise<Snapshot>;
+  subscribeProgress(callback: (progress: OfficeProgress) => void): () => void;
+  subscribeUsage(callback: (usage: UsageSnapshot) => void): () => void;
+  subscribeConversation(callback: (patch: ConversationPatch) => void): () => void;
+  watchConversation(id: string, token: number): Promise<Message[]>;
+  unwatchConversation(token: number): Promise<void>;
+  readConversation(id: string): Promise<Message[]>;
+  readHandoff(id: string): Promise<Handoff>;
   subscribe(callback: (snapshot: Snapshot) => void): () => void;
   folder(): Promise<string | null>;
   chooseHandoff(): Promise<Handoff | null>;
@@ -69,6 +95,8 @@ export interface OfficeAPI {
     requestedSeat?: number,
     roleProfileId?: string,
   ): Promise<Member>;
+  appointManager(id: string): Promise<void>;
+  setManagerRole(id: string, role: string, roleProfileId?: string): Promise<void>;
   setModel(id: string, model: string): Promise<void>;
   setReasoningEffort(id: string, effort: string): Promise<void>;
   setAccess(id: string, access: AccessLevel): Promise<void>;

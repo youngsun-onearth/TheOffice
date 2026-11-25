@@ -11,7 +11,7 @@ async function fixture(t: TestContext) {
 const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
  const m=JSON.parse(line);if(m.id===undefined)return;
- if(m.method==='hold')return;
+ if(m.method==='hold'||m.params?.hold)return;
  setTimeout(()=>send({id:m.id,result:{value:m.params?.value,method:m.method}}),m.params?.delay||0);
 });
 `,{mode:0o755});
@@ -47,4 +47,14 @@ test('aborted or disconnected RPCs settle once and cannot consume subsequent req
   const stopped = client.request('hold',{}, {timeoutMs:0});
   const disconnected = assert.rejects(stopped,/연결 종료/);client.stop();await disconnected;
   await assert.rejects(client.request('echo',{}, {signal:controller.signal}),/중지/);
+});
+
+test('connection tracing records request timing and timeouts without logging request bodies',async t=>{
+  const client = await fixture(t);const events:any[]=[];
+  client.on('connection-diagnostic',event=>events.push(event));
+  await client.request('thread/resume',{threadId:'test-thread',prompt:'private request contents'});
+  await assert.rejects(client.request('thread/read',{hold:true,threadId:'test-thread'},{timeoutMs:10}),CodexRequestTimeout);
+  assert.deepEqual(events.map(e=>e.event),['rpc-start','rpc-reply','rpc-start','rpc-timeout']);
+  assert.ok(events.every(e=>typeof e.requestId==='number'&&typeof e.elapsedMs==='number'));
+  assert.ok(!JSON.stringify(events).includes('private request contents'));
 });

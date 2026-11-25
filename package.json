@@ -1,6 +1,6 @@
 {
   "name": "pixel-office",
-  "version": "0.10.34",
+  "version": "0.10.60",
   "private": true,
   "description": "A little office for your Codex development team",
   "main": "dist-electron/main.js",
@@ -24,12 +24,14 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^10.0.0",
-    "remark-gfm": "^4.0.0"
+    "remark-gfm": "^4.0.0",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "@types/three": "0.187.0",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^45.3.3",
     "playwright": "^1.56.0",

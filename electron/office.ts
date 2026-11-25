@@ -1,5 +1,7 @@
+import { OfficeStore } from "./office-store";
 import { normalizeWorkspaceLayout } from "./workspace-layout";
-import { ThreadConnections, waitForConnection } from "./thread-connections";
+import { ThreadConnections, waitForConnection, CONNECTION_STALLED_PREFIX } from "./thread-connections";
+import { writeConnectionDiagnostic } from './connection-diagnostics';
 import { needsWorkAttention } from "./work-results";
 import {UserQuestions,userQuestion,questionItems,USER_QUESTION_POLICY} from "./user-questions";
 import type {UserQuestion,UserQuestionItem} from "./types";
@@ -12,14 +14,22 @@ import { writeTeamReport } from "./team-report";
 import { createReportJourney, createUserJourney } from "./choreography";
 import type { TeamRun } from "./types";
 import { roleCatalog, readRoleProfile, saveRoleProfile } from "./role-profiles";
-import { readTodo, writeTodo } from "./todo-file";
+import { readTodo, writeTodo, migrateDepartmentTodo } from "./todo-file";
+import { readProjectGuidelines, writeProjectGuidelines, projectGuidelinesInput } from './project-guidelines';
+import {rosterWorkHistory} from './work-history';
+import {initialLoungeCompletions,loungeCompletion,todaysCompletions} from './lounge';
+import {LOUNGE_GUARD_SEAT,loungeWalkable,loungePath} from './lounge-choreography';
+import {castCharacter} from './cast';
+import {deskBlocks,deskBlockNames,validateDeskBlockNames} from './desk-blocks';
+import {VentureWorkflow} from './venture-workflow';
+import {VentureTurns} from './venture-turns';
+import {canJoinVenture, isActiveVenture, venturePhaseLabel, VENTURE_NAME, type VentureMeeting, type VenturePerson, type VentureRequest} from './venture-types';
 import { EventEmitter } from "node:events";
 import {
   mkdirSync,
   existsSync,
   readFileSync,
   writeFileSync,
-  renameSync,
   statSync,
   realpathSync,
   unlinkSync,
@@ -46,6 +56,7 @@ import type {
   Position,
   ChatSize,
   WorkLog,
+  Department,
 } from "./types";
 
 import {
@@ -86,6 +97,8 @@ export class Office extends EventEmitter {
   readonly usage: UsageTracker;
   private teamCoordinators = new Map<string, TeamCoordinator>();
   private teamStarting = new Set<string>();
+  private venture?: VentureWorkflow;
+  private readonly ventureTurns: VentureTurns;
   private observer?: ThreadObserver;
   private observing?: Promise<void>;
   private observerGeneration = 0;
@@ -105,6 +118,9 @@ export class Office extends EventEmitter {
   });
   private approvalIds = new Map<string, number | string>();
   private publishTimer?: NodeJS.Timeout;
+  private readonly streamingMembers = new Set<Member>();
+  private readonly store: OfficeStore;
+  private changeQueued = false;
   constructor(
     readonly dataDir: string,
     readonly codex: CodexTransport,
@@ -114,9 +130,12 @@ export class Office extends EventEmitter {
     officeProject?: string,
   ) {
     super();
+    codex.on('connection-diagnostic', event => writeConnectionDiagnostic(dataDir, event));
+    this.ventureTurns = new VentureTurns(codex, dataDir);
     this.threadConnections = new ThreadConnections(codex);
     mkdirSync(dataDir, { recursive: true });
     const file = path.join(dataDir, "office.json");
+    this.store = new OfficeStore(file, () => this.state);
     this.state = emptyState();
     if (existsSync(file)) {
       try {
@@ -141,6 +160,8 @@ export class Office extends EventEmitter {
       }
     }
     this.state.officeProject ||= officeProject;
+    this.state.loungeCompletions ??= initialLoungeCompletions(this.state);
+    if(this.state.loungeGuard&&!loungeWalkable(this.state.loungeGuard.location))this.state.loungeGuard.location={...LOUNGE_GUARD_SEAT};
     if (this.state.workspaceLayout) {
       try { this.state.workspaceLayout = normalizeWorkspaceLayout(this.state.workspaceLayout); }
       catch { delete this.state.workspaceLayout; }
@@ -152,6 +173,15 @@ export class Office extends EventEmitter {
       team.events.push({at:Date.now(),kind:'재시작 중단',text:team.reason});
       for(const task of team.tasks)if(['sharing','running','reporting','questioning'].includes(task.status))task.status='interrupted';
     }
+    for (const meeting of this.state.ventureMeetings || []) {
+      if (!isActiveVenture(meeting)) continue;
+      meeting.status = 'stopped';
+      meeting.finishedAt = Date.now();
+      meeting.notice = '앱이 종료되어 회의가 중단되었습니다.';
+      for (const assignment of meeting.assignments) {
+        if (['waiting', 'running'].includes(assignment.status)) assignment.status = 'stopped';
+      }
+    }
 
     for (const m of [...this.state.members, ...this.state.archives]) {
       for (const log of m.workLogs || []) if (log.status === "running") { log.status = "interrupted"; log.finishedAt = Date.now(); log.items = ["앱이 종료되어 업무가 중단되었습니다."]; }
@@ -159,11 +189,19 @@ export class Office extends EventEmitter {
       if (m.externalSession) { m.status = 'idle'; delete m.error; }
       delete m.externalSession;
       delete m.teamRunId;
+      delete m.ventureMeetingId;
       delete m.progress;
       delete m.journey; // An interrupted animation never resets a conversation or replays an old exit.
       if (!isAccessLevel(m.access)) m.access = "project";
       if (!isPosition(m.position)) m.position = "developer";
       if (!isAppearance(m.appearance)) m.appearance = appearanceFor(m.id);
+    }
+    // The retired hiring profile must not supply instructions for future turns.
+    for (const member of this.state.members) {
+      if (member.roleProfile?.id === 'manager') {
+        if (member.role === member.roleProfile.name) member.role = '전문 역할 미지정';
+        delete member.roleProfile;
+      }
     }
     for (const d of this.state.departments) {
       d.owner ??= { name: "나", color: 0 };
@@ -178,8 +216,9 @@ export class Office extends EventEmitter {
     for (const d of this.state.departments)
       d.owner.appearance = { ...this.state.ownerAppearance };
     this.usage = new UsageTracker(codex, () => {
-      this.emit("change", this.snapshot());
+      this.emit("usage", this.usage.snapshot);
       for(const coordinator of this.teamCoordinators.values())coordinator.checkBudget();
+      if (this.usage.snapshot.ordinaryUsageAllowed === false) this.venture?.stop('Codex가 업무 사용을 제한하여 회의를 중지했습니다.');
     });
     for (const m of this.state.members) {
       if (!["idle", "error"].includes(m.status)) {
@@ -193,6 +232,7 @@ export class Office extends EventEmitter {
     codex.on("notification", (msg) => this.notification(msg));
     codex.on("request", (msg) => this.serverRequest(msg));
     codex.on("disconnected", (error) => {
+      this.venture?.stop('Codex 연결이 종료되어 회의가 중단되었습니다.');
       this.resetSessionConnection();
       this.userQuestions.cancelAll();this.teamInputs.clear();
       this.approvals = [];
@@ -205,6 +245,10 @@ export class Office extends EventEmitter {
       for (const run of this.active.values()) run.reject(error);
       this.publish();
     });
+    for (const department of this.state.departments) {
+      try { this.initializeDepartmentTodo(department); }
+      catch (error) { this.activity(`부서 To-Do 분리 확인 필요: ${(error as Error).message}`, 'system', department.id); }
+    }
     this.migrateHandoffs();
     for(const team of interruptedTeams)try{team.reportPath=writeTeamReport(this.department(team.departmentId).projectPath,team);}catch(error){team.events.push({at:Date.now(),kind:'보고서 저장 오류',text:(error as Error).message});}
     this.save();
@@ -219,28 +263,38 @@ export class Office extends EventEmitter {
     };
   }
   save() {
-    const file = path.join(this.dataDir, "office.json");
-    writeFileSync(file + ".tmp", JSON.stringify(this.state, null, 2), {
-      mode: 0o600,
-    });
-    renameSync(file + ".tmp", file);
+    this.store.save();
   }
-  publish(throttle = false) {
-    if (throttle) {
-      if (!this.publishTimer)
-        this.publishTimer = setTimeout(() => {
-          this.publishTimer = undefined;
-          this.save();
-          this.emit("change", this.snapshot());
-        }, 80);
-      return;
-    }
+  publish() {
+    this.save();
+    this.publishView();
+  }
+  private publishView() {
+    this.changeQueued = false;
     if (this.publishTimer) {
       clearTimeout(this.publishTimer);
       this.publishTimer = undefined;
     }
-    this.save();
+    this.streamingMembers.clear();
     this.emit("change", this.snapshot());
+  }
+  private publishRuntime() {
+    this.store.checkpoint();
+    if (this.changeQueued) return;
+    this.changeQueued = true;
+    setImmediate(() => {
+      if (this.changeQueued) this.publishView();
+    });
+  }
+  private publishStream(member: Member) {
+    this.store.checkpoint();
+    this.streamingMembers.add(member);
+    if (!this.publishTimer) this.publishTimer = setTimeout(() => {
+      this.publishTimer = undefined;
+      const progress = Array.from(this.streamingMembers, ({ id, progress }) => ({ id, progress }));
+      this.streamingMembers.clear();
+      this.emit("stream", progress);
+    }, 80);
   }
   activity(
     text: string,
@@ -285,7 +339,7 @@ export class Office extends EventEmitter {
     name = this.validateText(name, "부서 이름", 30);
     if (this.state.departments.some((d) => d.name === name))
       throw new Error("같은 이름의 부서가 있습니다.");
-    const d = {
+    const d: Department = {
       id: uid(),
       name,
       projectPath: this.project(folder),
@@ -293,6 +347,7 @@ export class Office extends EventEmitter {
         this.state.departments.length % 4
       ],
       createdAt: Date.now(),
+      todoStorage: 'department' as const,
       owner: {
         name: "나",
         color: 0,
@@ -334,6 +389,8 @@ export class Office extends EventEmitter {
   }
   deleteDepartment(id: string) {
     this.department(id);
+    if (this.venture?.meeting.departmentId === id)
+      throw new Error('신사업 발굴 회의가 끝난 후 부서를 삭제해 주세요.');
     if (this.state.members.some((m) => m.departmentId === id))
       throw new Error("팀원이 있는 부서는 삭제할 수 없습니다.");
     this.state.departments = this.state.departments.filter((d) => d.id !== id);
@@ -344,11 +401,60 @@ export class Office extends EventEmitter {
     this.state.erinNote = { text, updatedAt: Date.now() };
     this.publish();
   }
+  setSharedNote(text:string,base:string){
+    if(typeof text!=='string'||text.length>60000)throw new Error('메모는 60,000자까지 저장할 수 있습니다.');
+    if((this.state.sharedNote?.text||'')!==base)throw new Error('통합 메모가 변경되었습니다. 현재 내용을 복사한 뒤 새로고침해 주세요.');
+    this.state.sharedNote={text,updatedAt:Date.now()};this.publish();
+  }
+  hireLoungeGuard(appearance:Appearance){
+    if(!isAppearance(appearance))throw new Error('경비원 캐릭터를 올바르게 선택해 주세요.');
+    const previous=this.state.loungeGuard;
+    this.state.loungeGuard={id:previous?.id||uid(),name:castCharacter(appearance).name,appearance:{...appearance},location:{...(previous?.location||LOUNGE_GUARD_SEAT)},hiredAt:previous?.hiredAt||Date.now()};
+    this.publish();return this.state.loungeGuard;
+  }
+  setLoungeGuardLocation(id:string,point:Point){
+    const guard=this.state.loungeGuard;if(!guard||guard.id!==id)throw new Error('고용된 경비원을 확인해 주세요.');
+    if(!loungeWalkable(point)||!loungePath(guard.location,point).length)throw new Error('가구나 벽 대신 빈 라운지 바닥을 선택해 주세요.');
+    guard.location={x:point.x,y:point.y};this.publish();
+  }
+  acknowledgeLoungeCompletions(ids:string[]){
+    if(!Array.isArray(ids)||ids.some(id=>typeof id!=='string'))throw new Error('확인할 완료 업무 ID가 올바르지 않습니다.');
+    const selected=new Set(ids);this.state.loungeCompletions=(this.state.loungeCompletions||[]).filter(item=>!selected.has(item.id));this.publish();
+  }
+  setComposerHeight(id:string,height:number){
+    if(!Number.isInteger(height)||height<64||height>480)throw new Error('입력창 높이는 64~480px로 지정해 주세요.');
+    this.member(id).composerHeight=height;this.publish();
+  }
+  setDeskBlockNames(id:string,value:unknown,base:unknown){
+    const department=this.department(id),next=validateDeskBlockNames(value),previous=validateDeskBlockNames(base),current=deskBlockNames(department.deskBlockNames);
+    if(deskBlocks.some(block=>current[block.id]!==previous[block.id]))throw new Error('다른 곳에서 팀 이름이 변경되었습니다. 편집 내용을 복사한 뒤 새로고침해 주세요.');
+    department.deskBlockNames=next;this.publish();
+  }
   readDepartmentTodo(id: string) {
-    return readTodo(this.project(this.department(id).projectPath));
+    const department = this.department(id);
+    if (department.todoStorage !== 'department') { this.initializeDepartmentTodo(department); this.save(); }
+    return readTodo(this.project(department.projectPath), id);
+  }
+  readDepartmentGuidelines(id: string) {
+    return readProjectGuidelines(this.project(this.department(id).projectPath));
+  }
+  saveDepartmentGuidelines(id: string, text: string, base: string | null) {
+    return writeProjectGuidelines(this.project(this.department(id).projectPath), text, base);
+  }
+  readAccountantGuidelines() {
+    return readProjectGuidelines(this.project(this.workProject({position:'accountant',departmentId:''})));
+  }
+  saveAccountantGuidelines(text:string,base:string|null) {
+    return writeProjectGuidelines(this.project(this.workProject({position:'accountant',departmentId:''})),text,base);
   }
   saveDepartmentTodo(id: string, text: string, base: string | null) {
-    return writeTodo(this.project(this.department(id).projectPath), text, base);
+    this.readDepartmentTodo(id);
+    return writeTodo(this.project(this.department(id).projectPath), text, base, id);
+  }
+  private initializeDepartmentTodo(department: Department) {
+    if (department.todoStorage === 'department') return;
+    migrateDepartmentTodo(this.project(department.projectPath), department.id);
+    department.todoStorage = 'department';
   }
   setDepartmentNote(id: string, text: string) {
     const department = this.department(id);
@@ -376,6 +482,84 @@ export class Office extends EventEmitter {
     const coordinator=this.teamCoordinators.get(id);
     if(coordinator)coordinator.stop();
   }
+  startVenture(request: VentureRequest) {
+    this.requireConnection();
+    if (this.venture) throw new Error('이미 신사업 발굴 회의가 진행 중입니다.');
+    if (this.usage.snapshot.ordinaryUsageAllowed === false) throw new Error('현재 Codex 사용 제한으로 회의를 시작할 수 없습니다.');
+    if (!request || typeof request.departmentId !== 'string' || typeof request.facilitatorId !== 'string'
+      || !Array.isArray(request.memberIds) || request.memberIds.some(id => typeof id !== 'string'))
+      throw new Error('회의 진행자와 참석자를 선택해 주세요.');
+    const department = this.department(request.departmentId);
+    const topic = this.validateText(request.topic, '신사업 발굴 주제', 1600);
+    const ids = [request.facilitatorId, ...request.memberIds];
+    if (new Set(ids).size !== ids.length || request.memberIds.length < 2)
+      throw new Error('진행자와 별도로 참석자 두 명 이상을 선택해 주세요.');
+    const people = ids.map(id => this.member(id));
+    for (const member of people) {
+      if (!canJoinVenture(member) || this.recovering.has(member.id) || this.locks.has(member.id))
+        throw new Error(`${member.name} 님은 지금 회의에 참석할 수 없습니다.`);
+    }
+    const participant = (member: Member): VenturePerson => ({
+      id: member.id, name: member.name, role: member.role,
+      department: this.state.departments.find(item => item.id === member.departmentId)?.name || '공용',
+    });
+    const meeting: VentureMeeting = {
+      id: uid(), departmentId: department.id, topic, facilitator: participant(people[0]),
+      members: people.slice(1).map(participant), status: 'running', phase: 'planning', startedAt: Date.now(),
+      assignments: [], signals: [], principles: [], cards: [],
+    };
+    const workflow = new VentureWorkflow(meeting, {
+      publish: () => this.publish(),
+      execute: (person, phase, prompt, signal) => {
+        const member = this.member(person.id);
+        this.requireConnection();
+        if (member.ventureMeetingId !== meeting.id) throw new Error('회의 참가 상태가 변경되었습니다.');
+        const effort = resolveReasoning(this.modelInfo(member.model), member.reasoningEffort);
+        return this.ventureTurns.execute(person, member.model, effort, phase, prompt, signal, member.roleProfile?.text);
+      },
+    });
+    this.venture = workflow;
+    const history = this.state.ventureMeetings ??= [];
+    history.push(meeting);
+    for (const member of people) member.ventureMeetingId = meeting.id;
+    try { this.publish(); }
+    catch (error) {
+      this.venture = undefined;
+      history.pop();
+      for (const member of people) delete member.ventureMeetingId;
+      throw error;
+    }
+    void this.finishVenture(workflow, people).catch(error => console.error(VENTURE_NAME, error.message));
+    return meeting.id;
+  }
+  stopVenture(id: string) {
+    if (this.venture?.meeting.id === id) this.venture.stop();
+  }
+  private async finishVenture(workflow: VentureWorkflow, people: Member[]) {
+    const {meeting} = workflow;
+    try {
+      meeting.cards = await workflow.run();
+      meeting.status = 'completed';
+    } catch (error) {
+      meeting.status = meeting.status === 'stopping' ? 'stopped' : 'failed';
+      if (meeting.status === 'failed') meeting.notice = `${venturePhaseLabel[meeting.phase]} · ${(error as Error).message}`;
+    } finally {
+      meeting.finishedAt = Date.now();
+      for (const assignment of meeting.assignments) {
+        if (['waiting', 'running'].includes(assignment.status)) assignment.status = 'stopped';
+      }
+      for (const member of people) delete member.ventureMeetingId;
+      this.venture = undefined;
+      try { this.publish(); }
+      catch (error) {
+        meeting.status = 'failed';
+        meeting.cards = [];
+        meeting.notice = '회의 결과를 아이디어 캐비닛에 저장하지 못했습니다.';
+        this.emit('change', this.snapshot());
+        throw error;
+      }
+    }
+  }
   async startTeam(managerId:string,stopRemaining:number | undefined,request:string) {
     this.requireConnection();
     const manager=this.member(managerId),department=this.department(manager.departmentId);
@@ -386,17 +570,16 @@ export class Office extends EventEmitter {
     this.teamStarting.add(department.id);
     try {
       if (this.observing) await this.observing;
-      const ready=(m:Member)=>!this.recovering.has(m.id)&&!m.teamRunId&&!this.locks.has(m.id)&&!m.journey&&(!!m.externalSession||['idle','error'].includes(m.status))&&!m.queuedMessages?.length&&(!m.roleProfile||m.hasOnboarded);
+      const ready=(m:Member)=>!this.recovering.has(m.id)&&!m.teamRunId&&!m.ventureMeetingId&&!this.locks.has(m.id)&&!m.journey&&(!!m.externalSession||['idle','error'].includes(m.status))&&!m.queuedMessages?.length&&(!m.roleProfile||m.hasOnboarded);
       if(!ready(manager)||(this.state.teamRuns||[]).some(r=>this.department(r.departmentId).projectPath===department.projectPath&&['planning','running','stopping'].includes(r.status)))throw new Error('팀장 또는 부서가 이미 업무 중입니다.');
       const workers=this.state.members.filter(m=>m.departmentId===department.id&&m.position==='developer'&&!m.companion&&ready(m));
       const todo=this.readDepartmentTodo(department.id);
-      const run:TeamRun={id:uid(),departmentId:department.id,managerId,managerName:manager.name,members:workers.map(m=>({id:m.id,name:m.name,role:m.role,persona:m.roleProfile?.text,access:m.access})),request,stopRemaining,orchestration:'manager',status:'planning',startedAt:Date.now(),todoText:todo.text,tasks:[],events:[]};
-      const persona=readRoleProfile(this.state.officeProject!,'manager');
+      const run:TeamRun={id:uid(),departmentId:department.id,managerId,managerName:manager.name,members:workers.map(m=>({id:m.id,name:m.name,role:m.role,persona:m.roleProfile?.text,access:m.access,...rosterWorkHistory(m,this.state.teamRuns||[])})),request,stopRemaining,orchestration:'manager',status:'planning',startedAt:Date.now(),todoText:todo.text,todoPath:todo.path,tasks:[],events:[]};
       run.reportPath=writeTeamReport(department.projectPath,run);
       (this.state.teamRuns??=[]).push(run);
       for(const m of [manager,...workers])m.teamRunId=run.id;
       const coordinator=new TeamCoordinator(run,{
-        result:(id, text, attention)=>this.recordWorkResult(id, text, attention),
+        result:(id, text, attention,title)=>this.recordWorkResult(id, text, attention,title,'team'),
         remaining:()=>weeklyRemaining(this.usage.snapshot),refresh:()=>this.refreshUsage(),
         execute:async(id,prompt,internal,allowed)=>{
           await this.waitTeamConnection(this.member(id), allowed);
@@ -423,11 +606,11 @@ export class Office extends EventEmitter {
         persist:run=>{run.reportPath=writeTeamReport(department.projectPath,run);this.publish();},
         publish:()=>this.publish(),
         release:run=>{
-          this.recordWorkResult(run.managerId, run.reason || run.notice || run.managerReport || '팀 업무가 종료되었습니다.', run.status !== 'completed');
+          this.recordWorkResult(run.managerId, run.reason || run.notice || run.managerReport || '팀 업무가 종료되었습니다.', run.status !== 'completed',`팀 조율 · ${run.request}`,'manager');
           for(const m of this.state.members.filter(m=>m.teamRunId===run.id)){delete m.teamRunId;delete m.journey;delete m.progress;if(m.externalSession?.state==='working')m.status='working';else if(m.status!=='error')m.status='idle';}
           this.teamCoordinators.delete(run.id);this.publish();
         },
-      },persona);
+      });
       this.teamCoordinators.set(run.id,coordinator);this.publish();
       void coordinator.start().catch(error=>console.error("Team coordinator:", error.message));return run.id;
     }finally{this.teamStarting.delete(department.id);}
@@ -626,10 +809,12 @@ export class Office extends EventEmitter {
       this.state.members.some(
         (m) =>
           m.companion &&
-          (m.externalSession || this.recovering.has(m.id) || this.locks.has(m.id) || !["idle", "error"].includes(m.status)),
+          (m.externalSession || m.ventureMeetingId || this.recovering.has(m.id) || this.locks.has(m.id) || !["idle", "error"].includes(m.status)),
       )
     )
-      throw new Error("에린의 업무가 끝난 후 연결해 주세요.");
+      throw new Error("에린의 업무나 회의가 끝난 후 연결해 주세요.");
+    if (this.state.members.some(m => m.position === 'accountant' && m.ventureMeetingId))
+      throw new Error('경리가 참석 중인 회의를 마친 후 연결해 주세요.');
     const d = this.state.departments[0];
     if (!d) throw new Error("부서를 먼저 생성해 주세요.");
     this.state.officeProject = this.project(projectPath);
@@ -696,6 +881,36 @@ export class Office extends EventEmitter {
     }
     return this.department(m.departmentId).projectPath;
   }
+  private requireAvailableForAppointment(member: Member) {
+    if (member.externalSession || this.recovering.has(member.id) || this.locks.has(member.id) ||
+        member.teamRunId || member.ventureMeetingId || member.journey || member.queuedMessages?.length ||
+        this.teamStarting.has(member.departmentId) || !['idle', 'error'].includes(member.status))
+      throw new Error('진행 중이거나 예약된 업무와 이동이 끝난 뒤 변경해 주세요.');
+  }
+  appointManager(id: string) {
+    const member = this.member(id);
+    if (member.position !== 'developer' || member.companion)
+      throw new Error('이 부서의 일반 팀원을 선택해 주세요.');
+    this.requireAvailableForAppointment(member);
+    if (this.state.members.some(other => other.departmentId === member.departmentId &&
+        (other.position === 'manager' || other.seat === reservedSeats.manager)))
+      throw new Error('팀장 자리가 이미 사용 중입니다.');
+    member.position = 'manager';
+    member.seat = reservedSeats.manager;
+    this.activity(`${member.name} 님이 팀장에 임명되었습니다.`, 'system', member.departmentId);
+    this.publish();
+  }
+  setManagerRole(id: string, role: string, roleProfileId?: string) {
+    const member = this.member(id);
+    if (member.position !== 'manager') throw new Error('부서 팀장을 선택해 주세요.');
+    this.requireAvailableForAppointment(member);
+    const profile = roleProfileId ? readRoleProfile(this.state.officeProject!, roleProfileId) : undefined;
+    member.role = profile?.name ?? this.validateText(role, '역할', 60);
+    member.roleProfile = profile;
+    if (!member.previousHandoff) member.hasOnboarded = true;
+    if (member.threadId) this.resumed.delete(member.threadId);
+    this.publish();
+  }
   setModel(id: string, model: string) {
     const m = this.member(id);
     if (!this.connection.models.some((x) => x.model === model))
@@ -721,7 +936,7 @@ export class Office extends EventEmitter {
     if (!isAccessLevel(access))
       throw new Error("사용할 수 없는 접근 권한입니다.");
     const m = this.member(id);
-    if (m.externalSession || this.recovering.has(id) || m.teamRunId || this.locks.has(id) || !["idle", "error"].includes(m.status))
+    if (m.externalSession || this.recovering.has(id) || m.teamRunId || m.ventureMeetingId || this.locks.has(id) || !["idle", "error"].includes(m.status))
       throw new Error("업무를 마치거나 중지한 후 접근 권한을 변경해 주세요.");
     m.access = access;
     this.publish();
@@ -852,7 +1067,7 @@ export class Office extends EventEmitter {
     m.progress!.connecting = true;
     m.progress!.stage = '세션 연결 중';
     this.preparingConnections.set(m.id, controller);
-    this.publish();
+    this.publishRuntime();
     try {
       const result = await work(controller.signal);
       if (controller.signal.aborted) throw controller.signal.reason;
@@ -861,7 +1076,7 @@ export class Office extends EventEmitter {
     finally {
       if (this.preparingConnections.get(m.id) === controller) this.preparingConnections.delete(m.id);
       if (ownsProgress) { delete m.progress; if (!m.externalSession) m.status = previousStatus; }
-      this.publish();
+      this.publishRuntime();
     }
   }
   private async ensureThread(m: Member, signal?: AbortSignal): Promise<void> {
@@ -877,7 +1092,7 @@ export class Office extends EventEmitter {
       model: m.model,
       approvalPolicy: policy.approvalPolicy,
       sandbox: policy.sandbox,
-      developerInstructions: memberInstructions(m.position === "manager" ? {...m,roleProfile:readRoleProfile(this.state.officeProject!,"manager")} : m, d.name, projectPath),
+      developerInstructions: memberInstructions(m, d.name, projectPath),
       config: {thread_unload_delay_secs: 0},
     };
     const expectedThreadId = m.threadId;
@@ -887,6 +1102,10 @@ export class Office extends EventEmitter {
       if (typeof result?.thread?.id !== 'string' || (expectedThreadId && result.thread.id !== expectedThreadId)) throw new Error('세션 연결 응답의 대화 ID가 일치하지 않습니다.');
       m.threadId = result.thread.id;
       if (m.model === config.model && m.access === access) this.resumed.add(m.threadId!);
+      if (!this.locks.has(m.id) && m.error?.startsWith(CONNECTION_STALLED_PREFIX)) {
+        m.status = 'idle'; delete m.error;
+        m.messages.push(this.message('system', '세션 연결이 복구되었습니다. 실패·취소된 지시는 실행하지 않았습니다. 필요한 업무를 다시 지시해 주세요.'));
+      }
       this.publish();
     }, stage => {
       if (m.progress?.connecting && m.progress.stage !== stage) { m.progress.stage = stage; this.publish(); }
@@ -976,7 +1195,7 @@ export class Office extends EventEmitter {
       lastSignalAt: now,
       stage: "모델 응답 대기",
     };
-    this.publish();
+    this.publishRuntime();
     await this.withConnection(m, signal => this.ensureThread(m, signal));
     if(allowed && !allowed())throw new Error("팀 업무가 중지되었습니다.");
     if (m.progress) {
@@ -1012,7 +1231,7 @@ export class Office extends EventEmitter {
     this.active.set(m.threadId!, active);
     m.status = mode === "work" || mode === "team" ? "working" : mode;
     m.error = undefined;
-    this.publish();
+    this.publishRuntime();
     try {
       const policy = accessPolicy(
         m.access,
@@ -1026,7 +1245,7 @@ export class Office extends EventEmitter {
         cwd: this.workProject(m),
         approvalPolicy: policy.approvalPolicy,
         sandboxPolicy: policy.sandboxPolicy,
-        input: attachmentInput(input+"\n\n<office_user_questions>"+USER_QUESTION_POLICY+"</office_user_questions>", attachments),
+        input: attachmentInput(input+projectGuidelinesInput(this.workProject(m))+"\n\n<office_user_questions>"+USER_QUESTION_POLICY+"</office_user_questions>", attachments),
       });
       active.turnId = result.turn.id;
       if(allowed && !allowed()) {
@@ -1034,7 +1253,7 @@ export class Office extends EventEmitter {
         throw new Error("팀 업무가 중지되었습니다.");
       }
       started?.();
-      this.publish();
+      this.publishRuntime();
       await completed;
       return [...(active.finalOutput.size ? active.finalOutput : active.output).values()].join("\n\n");
     } finally {
@@ -1045,10 +1264,11 @@ export class Office extends EventEmitter {
       this.userQuestions.cancelMember(m.id);
       this.approvals = this.approvals.filter((a) => a.memberId !== m.id);
       for (const msg of m.messages) msg.running = false;
-      this.publish();
+      this.publishRuntime();
     }
   }
   private async locked(id: string, work: (m: Member) => Promise<void>, team = false) {
+    if(this.member(id).ventureMeetingId)throw new Error("신사업 발굴 회의에 참여 중입니다.");
     if(this.member(id).externalSession || this.recovering.has(id))throw new Error("외부 세션을 사용 중입니다. 자동 재연결을 기다려 주세요.");
     if(this.member(id).teamRunId && !team)throw new Error("팀 업무에 참여 중입니다. 팀 업무를 중지한 뒤 직접 지시해 주세요.");
     if (this.locks.has(id))
@@ -1074,13 +1294,17 @@ export class Office extends EventEmitter {
       this.locks.delete(id);
     }
   }
-  private recordWorkResult(id: string, text: string, attention = false) {
+  private recordWorkResult(id: string, text: string, attention = false,title?:string,source:'personal'|'team'|'manager'='personal') {
     const member = this.member(id);
+    const resultId=uid(),at=Date.now(),kind=attention||needsWorkAttention(text)?'attention':'completed';
     (member.workResults ??= []).push({
-      id: uid(), at: Date.now(),
-      kind: attention || needsWorkAttention(text) ? 'attention' : 'completed',
+      id: resultId, at,
+      kind,
       summary: journalLine(text, 300),
     });
+    // A team's implementation report is distinct from QA acceptance; show it as
+    // a team report even when the head marker correctly requests verification.
+    if(kind==='completed'||(source==='team'&&!attention))this.state.loungeCompletions=[...todaysCompletions(this.state.loungeCompletions||[],at),loungeCompletion(this.state,member,resultId,at,title||text,source)];
   }
   acknowledgeWorkResults(id: string, resultIds: string[]) {
     if (!Array.isArray(resultIds) || resultIds.some(id => typeof id !== 'string'))
@@ -1098,7 +1322,7 @@ export class Office extends EventEmitter {
   }
   importAttachments(id: string, files: AttachmentUpload[], preview?: (data: Buffer) => string) {
     const member = this.member(id);
-    if (member.teamRunId || member.externalSession) throw new Error('개인 지시를 보낼 수 있는 팀원을 선택해 주세요.');
+    if (member.teamRunId || member.ventureMeetingId || member.externalSession) throw new Error('개인 지시를 보낼 수 있는 팀원을 선택해 주세요.');
     const attachments = saveAttachments(this.workProject(member), id, files, preview);
     (this.state.attachments ??= []).push(...attachments);this.publish();return attachments;
   }
@@ -1122,7 +1346,7 @@ export class Office extends EventEmitter {
   queueMessage(id: string, text?: string, queuedId?: string, attachmentIds?: string[]) {
     const m = this.member(id);
     if(m.externalSession)throw new Error(m.externalSession.label);
-    if(m.teamRunId)throw new Error("팀 업무 참여 중에는 개인 예약을 추가·수정할 수 없습니다.");
+    if(m.teamRunId || m.ventureMeetingId)throw new Error("팀 업무 또는 신사업 발굴 회의 참여 중에는 개인 예약을 추가·수정할 수 없습니다.");
     if (text === undefined) {
       m.queuedMessages = queuedId ? (m.queuedMessages || []).filter(q => q.id !== queuedId) : [];
       this.publish(); return;
@@ -1147,20 +1371,20 @@ export class Office extends EventEmitter {
     await this.checkMemberConnection(id);
     await this.locked(id, async (m) => {
       if (queuedId) m.queuedMessages = (m.queuedMessages || []).filter(q => q.id !== queuedId);
-      const log: WorkLog = { id: uid(), request: journalLine(text+(prepared.attachments.length?` · 첨부 ${prepared.attachments.map(a=>a.name).join(", ")}`:"")), startedAt: Date.now(), status: "running", items: [] };
+      const log: WorkLog = { id: uid(), prompt: text, request: journalLine(text+(prepared.attachments.length?` · 첨부 ${prepared.attachments.map(a=>a.name).join(", ")}`:"")), startedAt: Date.now(), status: "running", items: [] };
       (m.workLogs ??= []).push(log);
-      this.publish();
+      this.publishRuntime();
       try {
         await this.arrive(m);
         if ((m.previousHandoff || m.roleProfile) && !m.hasOnboarded) await this.onboard(m);
         m.messages.push({...this.message("user", text),attachments:prepared.attachments});
-        this.publish();
+        this.publishRuntime();
         const answer = await this.run(m, text, "work", () => {
           m.instructionCount++;
         }, undefined, prepared.attachments);
         finishJournal(log, answer, undefined, !!m.companion);
-        this.recordWorkResult(m.id, answer);
-        this.publish();
+        this.recordWorkResult(m.id, answer,false,log.request);
+        this.publishRuntime();
       } catch (error) {
         finishJournal(log, "", (error as Error).message, !!m.companion);
         this.recordWorkResult(m.id, (error as Error).message, true);
@@ -1189,6 +1413,7 @@ export class Office extends EventEmitter {
   }
   async interrupt(id: string, fromTeam = false) {
     const m = this.member(id);
+    if (m.ventureMeetingId) { this.stopVenture(m.ventureMeetingId); return; }
     if(m.teamRunId && !fromTeam){this.stopTeam(m.teamRunId);return;}
     const preparing = this.preparingConnections.get(id);
     if (preparing) { preparing.abort(new Error('업무를 중지했습니다.')); return; }
@@ -1283,7 +1508,7 @@ export class Office extends EventEmitter {
     const h = this.getHandoff(id);
     validateManagedHandoff(h);
     const references = this.state.members.filter(m => [m.handoff?.path, m.previousHandoff?.path].includes(h.path));
-    if (references.some(m => m.externalSession || this.recovering.has(m.id) || m.teamRunId || this.locks.has(m.id) || m.journey || !["idle", "error"].includes(m.status)))
+    if (references.some(m => m.externalSession || this.recovering.has(m.id) || m.teamRunId || m.ventureMeetingId || this.locks.has(m.id) || m.journey || !["idle", "error"].includes(m.status)))
       throw new Error("이 문서를 사용하는 팀원의 업무가 끝난 뒤 삭제해 주세요.");
     for (const m of references) this.locks.add(m.id);
     try {
@@ -1473,13 +1698,13 @@ export class Office extends EventEmitter {
       }
       item.text += p.delta;
       active.output.set(p.itemId, item.text);
-      this.publish(true);
+      this.publishStream(m);
     }
     if (msg.method === "item/commandExecution/outputDelta") {
       const item = m.messages.find((x) => x.id === p.itemId);
       if (item) {
         item.text = (item.text + p.delta).slice(0, 24000);
-        this.publish(true);
+        this.publishStream(m);
       }
     }
     if (msg.method === "item/started" || msg.method === "item/completed") {
@@ -1528,7 +1753,7 @@ export class Office extends EventEmitter {
         };
         if (existing) Object.assign(existing, record);
         else m.messages.push(record);
-        this.publish(true);
+        this.publishStream(m);
       }
     }
     if (msg.method === "turn/completed") {
@@ -1640,6 +1865,6 @@ export class Office extends EventEmitter {
     this.publish();
   }
   isBusy() {
-    return this.locks.size > 0 || this.teamCoordinators.size > 0;
+    return this.locks.size > 0 || this.teamCoordinators.size > 0 || !!this.venture;
   }
 }

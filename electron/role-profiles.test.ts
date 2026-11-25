@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { roleCatalog, readRoleProfile, saveRoleProfile } from './role-profiles';
 const fixture=()=>mkdtempSync(path.join(process.cwd(),'.test-artifacts/roles-unit-'));
-test('four role files are readable and editable without changing bundled defaults',()=>{
+test('catalog role files are readable and editable without changing bundled defaults',()=>{
   const root=fixture();
   for(const role of roleCatalog){
     const p=readRoleProfile(root,role.id);
