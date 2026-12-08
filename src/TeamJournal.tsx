@@ -1,7 +1,6 @@
 import {useEffect,useState} from 'react';
 import {X,Archive} from 'lucide-react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import OfficeMarkdown from './OfficeMarkdown';
 import type {Department,TeamRun} from './api';
 import {teamReport} from '../electron/team-protocol';
 import {journalLine} from '../electron/work-journal';
@@ -22,7 +21,7 @@ export default function TeamJournal({department,runs,onClose}:{department:Depart
         <details className="journal-entry"><summary>{journalLine(run.request)||'팀 업무 지시'} · 프롬프트 전문</summary><section className="journal-prompt"><h4>팀 업무 프롬프트 전문</h4><pre>{run.request}</pre></section></details>
         <details className="journal-entry"><summary>시작 당시 To-Do 원문</summary>{run.todoPath&&<p className="todo-path">{run.todoPath}</p>}<section className="journal-prompt"><pre>{run.todoText||'당시 To-Do 내용이 없습니다.'}</pre></section></details>
         {run.reportPath&&<p className="todo-path team-journal-path">{run.reportPath}</p>}
-        <div className="team-report markdown" aria-label="보관된 팀 업무 보고서"><Markdown remarkPlugins={[remarkGfm]}>{teamReport(run)}</Markdown></div>
+        <div className="team-report markdown" aria-label="보관된 팀 업무 보고서"><OfficeMarkdown baseDirectory={department.projectPath}>{teamReport(run)}</OfficeMarkdown></div>
       </>:<p>팀 업무를 시작하면 지시와 결과가 이 캐비닛에 보관됩니다. 이전 팀장의 기록도 함께 조회할 수 있습니다.</p>}</div>
     </div>
   </section></div>;

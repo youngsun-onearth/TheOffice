@@ -151,6 +151,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     calls=fs.readFileSync(path.join(root,'rpc.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(calls.filter(c=>c.method==='thread/resume'&&c.params.threadId==='blocked-thread').length,1);
     assert.equal(calls.filter(c=>c.method==='turn/start'&&c.params.threadId==='blocked-thread').length,1);
+    await wait(page,s=>s.state.members.find(m=>m.id==='blocked').workLogs?.at(-1)?.status==='completed');
     console.log('PASS: idle recovery, active protection, deadline unlock, capped unresponsive probes, queued work preservation, no duplicate resume or replay, late recovery and metadata diagnostics');
   } finally {await app.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -9,7 +9,7 @@ const fs = require("node:fs"),
 (async () => {
   const threadId = process.env.CODEX_THREAD_ID;
   if (!threadId) throw Error("CODEX_THREAD_ID is required.");
-  const sessionRoot = path.join(os.homedir(), ".codex/sessions");
+  const sessionRoot = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "sessions");
   function locate(dir) {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, e.name);
@@ -51,7 +51,7 @@ const fs = require("node:fs"),
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.PIXEL_OFFICE_DATA;
   const executablePath = path.resolve(
-    "release/mac-arm64/Pixel Office.app/Contents/MacOS/Electron",
+    process.env.OFFICE_APP_EXECUTABLE || "release/mac-arm64/Pixel Office.app/Contents/MacOS/Electron",
   );
   const app = await electron.launch({ executablePath, args: [], env });
   try {

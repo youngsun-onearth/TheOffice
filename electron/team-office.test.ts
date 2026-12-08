@@ -143,8 +143,13 @@ test('raw To-Do is passed unchanged without quota, parsing, task-count or file-c
   assert.equal(b.workResults?.[0].kind, 'completed');
   assert.equal(office.member(run.managerId).workResults?.[0].kind, 'completed');
   assert.equal(office.state.loungeCompletions!.filter(item=>item.source==='team').length,2);
-  assert.equal(office.state.loungeCompletions!.find(item=>item.memberId===a.id)!.summary,'A');
-  assert.equal(office.state.loungeCompletions!.find(item=>item.source==='manager')!.departmentId,run.departmentId);
+  const workerCompletion=office.state.loungeCompletions!.find(item=>item.memberId===a.id)!;
+  assert.equal(workerCompletion.summary,'변경 파일과 검증 결과를 보고합니다.');
+  assert.equal(workerCompletion.messageId,a.messages.find(message=>message.kind==='team'&&message.role==='user')?.id);
+  const managerCompletion=office.state.loungeCompletions!.find(item=>item.source==='manager')!;
+  assert.equal(managerCompletion.departmentId,run.departmentId);
+  assert.equal(managerCompletion.summary,'수행 내용과 검증 결과를 정리했습니다.');
+  assert.equal(managerCompletion.messageId,office.member(run.managerId).messages.find(message=>message.kind==='team'&&message.role==='user')?.id);
 });
 test('lounge includes completed implementation handoffs as team reports while preserving the QA attention marker',async t=>{
   const {office,transport,a,assignment,start}=await fixture(t);
@@ -153,7 +158,7 @@ test('lounge includes completed implementation handoffs as team reports while pr
   transport.finish(a.threadId!,'구현을 마쳤습니다. 미검증 항목은 QA에게 인계합니다.');await wait(()=>run.status==='completed'&&!a.teamRunId);
   assert.equal(a.workResults?.[0].kind,'attention');
   const item=office.state.loungeCompletions!.find(item=>item.memberId===a.id)!;
-  assert.equal(item.source,'team');assert.equal(item.summary,'IMPLEMENT');
+  assert.equal(item.source,'team');assert.equal(item.summary,'미검증 항목은 QA에게 인계합니다.');
 });
 test('manager assigns the next task after completion and each worker runs only one at a time',async t=>{
   const {transport,a,b,assignment,start}=await fixture(t);

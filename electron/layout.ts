@@ -117,6 +117,7 @@ export const walls: Rect[] = [
   { x: 80, y: 710, w: 10, h: 370 },
 ];
 export const focusMeetingIsland: Rect = { x: 842, y: 909, w: 194, h: 89 };
+export const journalCabinet: Rect = { x: 1025, y: 430, w: 48, h: 120 };
 export const furnishings: Rect[] = [
   focusMeetingIsland,
   { x: 100, y: 490, w: 150, h: 45 },
@@ -127,7 +128,7 @@ export const furnishings: Rect[] = [
   { x: 970, y: 140, w: 65, h: 145 }, // owner sofa
   { x: 600, y: 100, w: 90, h: 35 },
   { x: 660, y: 365, w: 240, h: 30 },
-  { x: 1025, y: 430, w: 48, h: 120 },
+  journalCabinet,
   { x: 130, y: 1050, w: 220, h: 28 },
   { x: 450, y: 760, w: 35, h: 35 },
   { x: 100, y: 350, w: 25, h: 25 },

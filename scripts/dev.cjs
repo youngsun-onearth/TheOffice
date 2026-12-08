@@ -1,9 +1,10 @@
 const { spawn, execFileSync } = require("node:child_process");
 const http = require("node:http");
-execFileSync("npx", ["tsc", "-p", "tsconfig.electron.json"], {
+const path = require("node:path");
+execFileSync(process.execPath, [require.resolve("typescript/bin/tsc"), "-p", "tsconfig.electron.json"], {
   stdio: "inherit",
 });
-const vite = spawn("npx", ["vite"], { stdio: "inherit" });
+const vite = spawn(process.execPath, [path.join(path.dirname(require.resolve("vite/package.json")), "bin", "vite.js")], { stdio: "inherit" });
 let electron;
 function check() {
   const req = http.get("http://127.0.0.1:5173", (res) => {

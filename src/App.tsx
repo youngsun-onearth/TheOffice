@@ -1,5 +1,6 @@
 import { useConversation } from "./conversation";
 import Workspace, { WorkspaceWindow, WorkspaceControls, WindowMoveHandle } from "./Workspace";
+import { CHAT_TEXT_DEFAULT } from "../electron/workspace-layout";
 import { departmentWorkCounts } from "../electron/work-results";
 import { officeBuildingFloors } from "../electron/office-floors";
 import OfficeBuilding from "./OfficeBuilding";
@@ -9,6 +10,7 @@ import type { Attachment } from "./api";
 import {
   memo,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -59,8 +61,8 @@ import {
   Coffee,
   PanelsTopLeft,
 } from "lucide-react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import OfficeMarkdown from "./OfficeMarkdown";
+import DailyRoutines from "./DailyRoutines";
 import {
   api,
   type Snapshot,
@@ -94,6 +96,7 @@ import ResizablePrompt from './ResizablePrompt';
 import {availableForMeeting,dismissMeeting,meetingOwner,summonMeeting,type Meeting,type MeetingVenue} from '../electron/meetings';
 import type {Point} from '../electron/layout';
 import CompanyLounge from './CompanyLounge';
+import type { LoungeCompletion } from '../electron/types';
 import SharedNote from './SharedNote';
 import DeskBlockEditor from './DeskBlockEditor';
 import type {DeskBlockId} from '../electron/desk-blocks';
@@ -148,12 +151,14 @@ function Modal({
   children,
   onClose,
   wide = false,
+  className,
 }: {
   title: string;
   eyebrow?: string;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
+  className?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -198,7 +203,7 @@ function Modal({
       }}
     >
       <div
-        className={`modal ${wide ? "wide" : ""}`}
+        className={`modal${wide ? " wide" : ""}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -219,7 +224,9 @@ function Modal({
   );
 }
 
-const MessageView = memo(function MessageView({ message }: { message: Message }) {
+const MessageView = memo(function MessageView({ message, jumpTarget, baseDirectory }: {
+  message: Message; jumpTarget?: boolean; baseDirectory?: string;
+}) {
   if (message.role === "system")
     return (
       <div className="system-message">
@@ -248,10 +255,10 @@ const MessageView = memo(function MessageView({ message }: { message: Message })
       </details>
     );
   return (
-    <div className={`message ${message.role} ${message.phase || ""}`}>
+    <div className={`message ${message.role} ${message.phase || ""}${jumpTarget ? ' message-jump-target' : ''}`} tabIndex={jumpTarget ? -1 : undefined}>
       <div className="message-meta">
         <span>
-          {message.role === "user" ? "나" : "Codex"}
+          {message.kind === "routine" ? "자동 루틴" : message.role === "user" ? "나" : "Codex"}
           {message.kind === "handoff"
             ? " · 인수인계"
             : message.kind === "onboarding"
@@ -270,9 +277,9 @@ const MessageView = memo(function MessageView({ message }: { message: Message })
       </div>
       {!!message.attachments?.length && <Attachments files={message.attachments}/> }
       <div className="markdown">
-        <Markdown remarkPlugins={[remarkGfm]}>
+        <OfficeMarkdown baseDirectory={message.projectPath ?? baseDirectory}>
           {message.text || (message.running ? "생각하고 있어요…" : "")}
-        </Markdown>
+        </OfficeMarkdown>
         {message.running && <i className="stream-cursor" />}
       </div>
     </div>
@@ -296,11 +303,13 @@ export default function App() {
   const [teamJournalDepartmentId,setTeamJournalDepartmentId] = useState<string>();
   const [departmentId, setDepartmentId] = useState<string>();
   const [selectedId, setSelectedId] = useState<string>();
+  const [conversationJump, setConversationJump] = useState<{ memberId: string; messageId?: string | null }>();
   const [erinMemoOpen, setErinMemoOpen] = useState(false);
   const [erinNoteDraft, setErinNoteDraft] = useState<string>();
   const [memoDepartmentId, setMemoDepartmentId] = useState<string>();
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [queueEdit, setQueueEdit] = useState<{memberId:string;id:string;text:string}>();
+  const [routineMemberId, setRoutineMemberId] = useState<string>();
   const [tab, setTab] = useState<"office" | "members" | "handoffs" | "lounge" | "building">("office");
   const [modal, setModal] = useState<
     | "department"
@@ -348,13 +357,14 @@ export default function App() {
   const capital = budgetView(snapshot?.usage, budgetId, budgetNow);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const appliedJump = useRef<typeof conversationJump>(undefined);
   const priorSeat = useRef<{ departmentId: string; seat: number } | undefined>(
     undefined,
   );
   useEffect(() => {
     if (!api) {
       setToast(
-        "Mac 데스크톱 앱에서 실행해 주세요. npm run dev로 시작할 수 있습니다.",
+        "Pixel Office 데스크톱 앱에서 실행해 주세요. npm run dev로 시작할 수 있습니다.",
       );
       return;
     }
@@ -408,6 +418,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
   const state = snapshot?.state;
+  const chatTextSize = state?.chatTextSize ?? CHAT_TEXT_DEFAULT;
   const connection = snapshot?.connection;
   const departments = state?.departments || [];
   const department =
@@ -481,8 +492,16 @@ export default function App() {
     setConfirmHandoffDelete(false);
   };
   const selected = allMembers.find((m) => m.id === selectedId);
+  const routineMember = state?.members.find(m => m.id === routineMemberId);
   const { messages: selectedMessages, ready: conversationReady } = useConversation(selected?.id);
-  const transcript = useMemo(() => selectedMessages.map(message => <MessageView key={message.id} message={message}/>), [selectedMessages]);
+  const selectedJump = showWorkspace && conversationJump?.memberId === selected?.id ? conversationJump : undefined;
+  const jumpMessageId = selectedJump?.messageId;
+  const chatProject = selected?.companion || selected?.position === "accountant"
+    ? state?.officeProject
+    : state?.departments.find(d => d.id === selected?.departmentId)?.projectPath;
+  const transcript = useMemo(() => selectedMessages.map(message => (
+    <MessageView key={message.id} message={message} jumpTarget={message.id === jumpMessageId} baseDirectory={chatProject} />
+  )), [selectedMessages, jumpMessageId, chatProject]);
   const sending = !!selected && sendingMembers.includes(selected.id);
   const archived = !!selected?.archivedAt;
   useEffect(() => {
@@ -505,18 +524,39 @@ export default function App() {
       if (
         next &&
         state.archives.find((m) => m.id === selectedId)?.archivedAt &&
-        selected?.status === "retiring"
+        selected?.status === "vacation"
       )
         setSelectedId(next.id);
     }
   }, [state?.members, selectedId]);
   useEffect(() => {
     stickToBottom.current = true;
-  }, [selectedId]);
+  }, [selectedId, showWorkspace]);
+  useLayoutEffect(() => {
+    if (!selectedJump || !conversationReady || appliedJump.current === selectedJump) return;
+    const frame = requestAnimationFrame(() => {
+      const scroll = scrollRef.current;
+      if (!scroll) return;
+      appliedJump.current = selectedJump;
+      const target = scroll.querySelector<HTMLElement>('.message-jump-target');
+      if (target) {
+        stickToBottom.current = false;
+        scroll.scrollTop += target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 10;
+        target.querySelector('.message-meta')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        target.focus({ preventScroll: true });
+      } else {
+        scroll.closest('.workspace-side')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        scroll.scrollTop = scroll.scrollHeight;
+        setToast('업무의 시작 위치를 찾을 수 없어 저장된 대화를 열었습니다.');
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [selectedJump, conversationReady]);
   useEffect(() => {
+    if (selectedJump && appliedJump.current !== selectedJump) return;
     if (stickToBottom.current && scrollRef.current)
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [selectedMessages.length, selectedMessages.at(-1)?.text, selectedId]);
+  }, [selectedMessages.length, selectedMessages.at(-1)?.text, selectedId, selectedJump, showWorkspace, chatTextSize]);
   const perform = async <T,>(
     action: () => Promise<T>,
   ): Promise<T | undefined> => {
@@ -645,8 +685,20 @@ export default function App() {
   const selectMember = (id: string) => {
     setSideFocus(value => value + 1);
     setErinMemoOpen(false);
+    setConversationJump(undefined);
     setSelectedId(id);
     setMemoDepartmentId(undefined);
+  };
+  const openCompletedConversation = (item: LoungeCompletion) => {
+    const member = allMembers.find(member => member.id === item.memberId);
+    if (!member) return;
+    const room = departments.find(department => department.id === item.departmentId)
+      ?? departments.find(department => department.id === member.departmentId);
+    if (room) openDepartment(room);
+    else setTab('office');
+    priorSeat.current = undefined;
+    selectMember(member.id);
+    setConversationJump({ memberId: member.id, messageId: item.messageId });
   };
   const openErinNote = () => { setSideFocus(value => value + 1); setErinMemoOpen(true); setSelectedId(undefined); setMemoDepartmentId(undefined); };
   const openOwner = () => {
@@ -671,7 +723,7 @@ export default function App() {
       .slice(0, 3) || [];
 
   return (
-    <div className="app-shell">
+    <div className={api.platform === "win32" ? "app-shell windows-shell" : "app-shell"}>
       <header className="titlebar">
         <div className="window-title">
           <Logo small />
@@ -832,6 +884,9 @@ export default function App() {
         {!!snapshot?.questions?.length && <button className="owner-question-alert" onClick={()=>setQuestionsOpen(true)}>대표 확인 {snapshot.questions.length}건</button>}
         {questionsOpen&&snapshot?.questions?.length? <UserQuestions questions={snapshot.questions} members={state?.members||[]} departments={departments} onClose={()=>setQuestionsOpen(false)} onVisit={id=>{const d=departments.find(d=>d.id===id);if(d)openDepartment(d);setQuestionsOpen(false);}}/>:null}
         {queueEdit && <div className="modal-backdrop"><form className="queue-edit-dialog" onSubmit={e=>{e.preventDefault();void perform(async()=>{await api.queueMessage(queueEdit.memberId,queueEdit.text,queueEdit.id);setQueueEdit(undefined);});}}><h3>예약 업무 수정</h3><textarea autoFocus aria-label="예약 업무 내용" value={queueEdit.text} onChange={e=>setQueueEdit({...queueEdit,text:e.target.value})}/><div><button type="button" onClick={()=>setQueueEdit(undefined)}>닫기</button><button type="submit" disabled={!queueEdit.text.trim()}>저장</button></div></form></div>}
+        {routineMember && <Modal className="routine-modal" title={`${routineMember.name} · 매일 루틴`} onClose={() => setRoutineMemberId(undefined)}>
+          <DailyRoutines key={routineMember.id} member={routineMember} />
+        </Modal>}
         {department && teamDepartmentId === department.id && snapshot && <TeamWork department={department} manager={manager} runs={(state?.teamRuns||[]).filter(r=>r.departmentId===department.id)} usage={snapshot.usage} onClose={()=>setTeamDepartmentId(undefined)} />}
         {profileEditor && <RoleProfiles initialId={profileEditor.id} onClose={()=>{setProfileEditor(undefined);void api.roleProfiles().then(setProfiles).catch(e=>setToast(e.message));}} />}
         {department && todoDepartmentId === department.id && <DepartmentTodo key={department.id} department={department} manager={manager} onTeamWork={()=>{setTodoDepartmentId(undefined);setTeamDepartmentId(department.id);}} onClose={()=>setTodoDepartmentId(undefined)} />}
@@ -855,7 +910,7 @@ export default function App() {
             else if (floor.kind === 'lounge') openCommonPage('lounge');
             else if (floor.kind === 'venture') setVentureCabinet({});
           }}/>}
-          {tab==='lounge'&&state&&<CompanyLounge meeting={meeting} onMeeting={()=>toggleMeeting('company')} state={state} onNote={()=>setSharedNoteOpen(true)}/>}
+          {tab==='lounge'&&state&&<CompanyLounge meeting={meeting} onMeeting={()=>toggleMeeting('company')} state={state} onNote={()=>setSharedNoteOpen(true)} onOpenCompletion={openCompletedConversation}/>}
           {showWorkspace&&<Workspace layout={state?.workspaceLayout} fitRequest={fitWindowsRequest} sideFocus={sideFocus} sideKey={erinMemoOpen ? "erin-note" : memoDepartmentId || selected?.id}
             onChange={layout => void perform(() => api.setWorkspaceLayout(layout))}
             sideWidth={selected ? 480 : 300} sideSize={selected?.chatSize}>
@@ -890,12 +945,11 @@ export default function App() {
                   <WorkspaceControls/>
                   <button
                     className="button subtle"
-                    title="부서 이름 수정"
-                    aria-label="부서 이름 수정"
+                    title="부서 이름과 프로젝트 폴더 설정"
                     disabled={!department}
                     onClick={() => showDepartment(true)}
                   >
-                    <Pencil size={13} />부서 이름 수정
+                    <Pencil size={13} />부서 설정
                   </button>
                 </div>
                 {tab === "office" && (
@@ -934,8 +988,8 @@ export default function App() {
                       onDismiss={(id) => {
                         void perform(() => api.dismiss(id));
                       }}
-                      onRetire={(id) => {
-                        void perform(() => api.retire(id));
+                      onVacation={(id) => {
+                        void perform(() => api.takeVacation(id));
                       }}
                       departmentName={department?.name || "새 사무실"}
                       department={department}
@@ -1063,7 +1117,7 @@ export default function App() {
                   <div className="member-list-view">
                     <div className="section-intro">
                       <h3>다음 사람을 위한 기록</h3>
-                      <p>20회마다 자동 작성 · 퇴사·해고 시 최신화 · 프로젝트 docs/office에 저장</p>
+                      <p>20회마다 자동 작성 · 휴가·해고 시 최신화 · 프로젝트 docs/office에 저장</p>
                     </div>
                     {handoffs.length ? (
                       handoffs.map((m) => (
@@ -1145,7 +1199,9 @@ export default function App() {
             ) : selected ? (
               <ResizableChat
                 key={selected.id}
-                onClose={() => setSelectedId(undefined)}
+                textSize={chatTextSize}
+                onTextSize={step => void perform(() => api.adjustChatTextSize(step))}
+                onClose={() => { setSelectedId(undefined); setConversationJump(undefined); }}
                 actions={<button className="icon-button chat-history-button" aria-label={`${selected.name} 작업 이력 열기`} title="작업 이력" onClick={()=>setHistoryMemberId(selected.id)}><History size={14}/><span>이력</span></button>}
               >
                 {selected.companion && <button className="button" onClick={openErinNote}><StickyNote size={13} />Erin에게 메모 남기기</button>}
@@ -1155,11 +1211,11 @@ export default function App() {
                     color={selected.color}
                     size={32}
                   />
-                  <div>
+                  <div className="chat-member-details">
                     <strong>
                       {selected.name}
                       <span>
-                        {selected.generation}기 {archived ? "· 이전 팀원" : ""}
+                        {selected.generation}기 {archived ? (selected.status === 'vacation' ? '· 휴가 전 대화' : '· 이전 팀원') : ''}
                       </span>
                     </strong>
                     <small>
@@ -1273,6 +1329,7 @@ export default function App() {
                     value={selectedId}
                     onChange={(e) => {
                       priorSeat.current = undefined;
+                      setConversationJump(undefined);
                       setSelectedId(e.target.value);
                     }}
                   >
@@ -1290,6 +1347,9 @@ export default function App() {
                         </option>
                       ))}
                   </select>
+                  {!archived && <button type="button" className="chat-routine-button" onClick={() => setRoutineMemberId(selected.id)}>
+                    <Clock3 size={14} />루틴
+                  </button>}
                   <button
                     disabled={!selected.handoff && !selected.previousHandoff}
                     title="인수인계 보기"
@@ -1374,7 +1434,7 @@ export default function App() {
                 {archived ? (
                   <div className="archived-notice">
                     <Clock3 size={14} />
-                    보관된 대화입니다. 현재 팀원을 선택해 주세요.
+                    {selected.status === 'vacation' ? '휴가 전 대화입니다. 현재 세션에서 업무를 이어갈 수 있습니다.' : '보관된 대화입니다. 현재 팀원을 선택해 주세요.'}
                   </div>
                 ) : selected.ventureMeetingId ? <div className="archived-notice">{VENTURE_NAME} 참여 중<button className="button" onClick={()=>setVentureRunId(selected.ventureMeetingId)}>회의 진행 보기</button></div>
                 : selected.externalSession ? <div className="external-session-notice" role="status"><strong>{selected.externalSession.label}</strong><p>{selected.externalSession.state === 'working' ? '작업이 끝날 때까지 기다립니다.' : 'ChatGPT가 세션을 반환하면 같은 대화로 자동 연결됩니다. 점유가 계속되면 ChatGPT에서 해당 대화를 닫아 주세요.'}</p><small>기존 대화와 예약은 보존됩니다. 연결 후 새 지시를 보낼 수 있습니다.</small></div> : selected.teamRunId ? <div className="archived-notice">팀 업무 참여 중 · 업무 지시와 보고는 팀장이 관리합니다.<button className="button" onClick={()=>setTeamDepartmentId(selected.departmentId)}>팀 업무·보고서</button><button className="button" onClick={()=>void perform(()=>api.stopTeam(selected.teamRunId!))}>팀 업무 중지</button></div> : (
@@ -1423,8 +1483,8 @@ export default function App() {
                         <span>
                           <Folder size={11} />
                           {selected.companion
-                            ? state?.officeProject?.split("/").pop()
-                            : department?.projectPath.split("/").pop()}
+                            ? state?.officeProject?.split(/[\\/]/).filter(Boolean).at(-1)
+                            : department?.projectPath.split(/[\\/]/).filter(Boolean).at(-1)}
                         </span>
                         {busy(selected) ? (
                           <button
@@ -1597,7 +1657,7 @@ export default function App() {
                   <FolderOpen size={17} />
                   <div>
                     <small>연결된 프로젝트</small>
-                    <strong>{department.projectPath.split("/").pop()}</strong>
+                    <strong>{department.projectPath.split(/[\\/]/).filter(Boolean).at(-1)}</strong>
                     <span title={department.projectPath}>
                       {department.projectPath}
                     </span>
@@ -1788,7 +1848,7 @@ export default function App() {
             <span>
               v0.10.1
               <span className="footer-dot" />
-              모든 기록은 이 Mac에 저장됩니다
+              모든 기록은 이 컴퓨터에 저장됩니다
             </span>
           </footer></>}
         </main>
@@ -2050,7 +2110,7 @@ export default function App() {
                         })
                       }
                     >
-                      <FolderOpen size={14} /> Mac에서 문서 선택
+                      <FolderOpen size={14} /> 문서 선택
                     </button>
                     {hireHandoff && (
                       <button
@@ -2098,7 +2158,7 @@ export default function App() {
                     type="button"
                     aria-label="프로젝트 폴더 선택"
                     className="folder-picker"
-                    disabled={modal === "editDepartment" && members.length > 0}
+                    disabled={formBusy}
                     onClick={() =>
                       void perform(async () => {
                         const selectedFolder = await api.folder();
@@ -2107,16 +2167,16 @@ export default function App() {
                     }
                   >
                     <FolderOpen size={19} />
-                    <span>{folder || "이 Mac에서 폴더 선택"}</span>
+                    <span>{folder || "이 컴퓨터에서 폴더 선택"}</span>
                     <ChevronRight size={15} />
                   </button>
                 </label>
                 <p className="form-note">
                   부서마다 프로젝트 폴더 하나를 맡습니다.
                   <br />
-                  {modal === "editDepartment" && members.length
-                    ? "팀원이 있는 동안 프로젝트 폴더는 고정됩니다."
-                    : "이 부서의 모든 팀원은 이 폴더에서 명령을 실행합니다."}
+                  {modal === "editDepartment"
+                    ? "폴더를 바꾸면 다음 업무부터 팀장과 일반 팀원이 새 폴더에서 작업합니다."
+                    : "이 부서의 팀장과 일반 팀원은 이 폴더에서 작업합니다."}
                 </p>
               </>
             )}
@@ -2194,6 +2254,8 @@ export default function App() {
             <dd>{connection?.models.length || 0}개</dd>
             <dt>작업 권한</dt>
             <dd>팀원별 Read only / Project access / Full access 설정</dd>
+            <dt>공용 작업 폴더</dt>
+            <dd title={state?.officeProject}>{state?.officeProject || "폴더 선택 필요"}</dd>
           </dl>
           <p className="form-note">
             기존 Codex 로그인을 사용합니다. 로그인이 필요하면 터미널에서{" "}
@@ -2221,6 +2283,15 @@ export default function App() {
               다시 연결
             </button>
           </div>
+          <button
+            className="data-folder-link"
+            onClick={() => void perform(async () => {
+              const folder = await api.folder();
+              if (folder) await api.setOfficeProject(folder);
+            })}
+          >
+            <FolderOpen size={13} /> 에린·경리 작업 폴더 선택
+          </button>
           <button
             className="data-folder-link"
             onClick={() => void perform(() => api.openData())}
@@ -2253,9 +2324,9 @@ export default function App() {
             </p>
             <p>
               <strong>4. 경험을 넘겨주세요.</strong> 사용자 지시 20회가 완료되면
-              자동으로 인수인계를 작성합니다. 머리 위의 퇴사 버튼을 누르면 최신
-              문서를 남기고 떠납니다. 새 세션의 신입은 문서를 확인하고
-              대기합니다. 인수인계와 온보딩은 20회에 포함하지 않습니다.
+              자동으로 인수인계를 작성합니다. 머리 위의 휴가 버튼을 누르면 팀원이
+              인수인계를 남기고 휴가를 다녀옵니다. 복귀한 팀원은 새 대화에서 문서를
+              확인하고 기다립니다. 인수인계 작성과 확인은 20회에 포함하지 않습니다.
             </p>
             <p>
               <strong>5. 모델과 기록을 관리하세요.</strong> 모델 변경은 다음
@@ -2349,9 +2420,9 @@ export default function App() {
         >
           {documentHandoff && <p className="handoff-location"><FolderOpen size={14} /><span>{documentHandoff.path}</span></p>}
           <div className="handoff-document markdown">
-            <Markdown remarkPlugins={[remarkGfm]}>
+            <OfficeMarkdown baseDirectory={documentHandoff?.path.match(/^.*[\\/]/)?.[0]}>
               {documentHandoff ? documentText ?? "불러오는 중…" : "아직 작성된 문서가 없습니다."}
-            </Markdown>
+            </OfficeMarkdown>
           </div>
           {confirmHandoffDelete && <div className="handoff-delete-confirm" role="alert">
             <strong>인수인계 파일을 휴지통으로 이동할까요?</strong>
@@ -2379,7 +2450,7 @@ export default function App() {
               }
             >
               <FolderOpen size={14} />
-              Finder에서 보기
+              {api.platform === "win32" ? "파일 탐색기에서 보기" : "Finder에서 보기"}
             </button>
             <button
               className="button primary"

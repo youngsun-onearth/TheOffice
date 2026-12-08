@@ -57,7 +57,7 @@ async function stateWhen(page, predicate, timeout = 45000) {
       0,
     );
     assert.equal(
-      await page.locator('button[aria-label="Erin Hannon 퇴사 처리"]').count(),
+      await page.locator('button[aria-label="Erin Hannon 휴가 보내기"]').count(),
       1,
     );
     await page.getByRole("button", { name: "대화 닫기", exact: true }).click();

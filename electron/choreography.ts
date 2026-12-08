@@ -1,6 +1,6 @@
 import { findPath, isWalkable, stations, type Point } from "./layout";
 export type Journey = {
-  kind: "arrival" | "departure" | "report" | "return" | "share" | "share-return" | "user-visit" | "user-return";
+  kind: "arrival" | "departure" | "vacation-departure" | "report" | "return" | "share" | "share-return" | "user-visit" | "user-return";
   recipientName?: string;
   questionId?:string;
   purpose?: 'question' | 'report';
@@ -21,7 +21,7 @@ export function routeLength(route: Point[]) {
     );
 }
 export function createJourney(
-  kind: "arrival" | "departure",
+  kind: "arrival" | "departure" | "vacation-departure",
   seat: number,
   startedAt = Date.now(),
 ): Journey {
@@ -31,8 +31,8 @@ export function createJourney(
   const end = kind === "arrival" ? station.point : entryPoint;
   const path = findPath(start, end);
   if (!path.length) throw new Error("출입문까지 이동 경로를 찾을 수 없습니다.");
-  const route = [start, ...path],
-    walkStartsAt = startedAt + (kind === "departure" ? 1900 : 1100);
+  const route = [start, ...path];
+  const walkStartsAt = startedAt + (kind === "arrival" ? 1100 : kind === "departure" ? 1900 : 0);
   const walkEndsAt = walkStartsAt + (routeLength(route) / WALK_SPEED) * 1000;
   return {
     kind,
@@ -40,7 +40,7 @@ export function createJourney(
     startedAt,
     walkStartsAt,
     walkEndsAt,
-    endsAt: walkEndsAt + (kind === "departure" ? 450 : 1200),
+    endsAt: walkEndsAt + (kind === "arrival" ? 1200 : 450),
   };
 }
 export function createReportJourney(seat:number, managerSeat:number, back=false, startedAt=Date.now()):Journey {
@@ -79,6 +79,7 @@ export function createSharingJourney(seat:number,targetSeat:number,back=false,st
 }
 export function journeyPose(journey: Journey, now: number) {
   const { route, walkStartsAt, walkEndsAt, endsAt, kind } = journey;
+  const leaving = kind === "departure" || kind === "vacation-departure";
   let remaining = Math.max(0, ((now - walkStartsAt) / 1000) * WALK_SPEED),
     point = route[0],
     direction = 1;
@@ -104,7 +105,7 @@ export function journeyPose(journey: Journey, now: number) {
         : "greeting"
       : now < walkEndsAt
         ? "walking"
-        : kind === "departure"
+        : leaving
           ? "exiting"
           : now < endsAt
             ? "greeting"

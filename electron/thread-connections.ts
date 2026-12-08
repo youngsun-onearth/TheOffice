@@ -55,6 +55,32 @@ export class ThreadConnections {
     for (const task of this.tasks.values()) task.controller.abort(new Error('세션 연결이 변경되었습니다.'));
     this.tasks.clear();
   }
+  hasPending(key: string): boolean {
+    return this.tasks.has(key);
+  }
+  async release(threadId: string, signal?: AbortSignal) {
+    const deadline = AbortSignal.timeout(this.timing.slowMs);
+    const cancellation = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    cancellation.throwIfAborted();
+    let closed!: () => void;
+    const released = new Promise<void>(resolve => { closed = resolve; });
+    const notification = (message: any) => {
+      if (message.params?.threadId === threadId && (message.method === "thread/closed" ||
+          (message.method === "thread/status/changed" && message.params.status?.type === "notLoaded")))
+        closed();
+    };
+    this.codex.on("notification", notification);
+    try {
+      const result = await this.codex.request("thread/unsubscribe", { threadId }, { signal: cancellation });
+      if (result?.status !== "notLoaded") await waitForConnection(released, cancellation);
+    } catch (error) {
+      if (deadline.aborted && !signal?.aborted)
+        throw new Error("이전 프로젝트의 세션 연결 해제가 아직 끝나지 않았습니다. 잠시 뒤 다시 시도해 주세요.");
+      throw error;
+    } finally {
+      this.codex.off("notification", notification);
+    }
+  }
   connect(
     key: string,
     threadId: string | undefined,

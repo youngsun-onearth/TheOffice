@@ -6,6 +6,7 @@ export type Status =
   | "question"
   | "approval"
   | "retiring"
+  | "vacation"
   | "error";
 export type AccessLevel = "read-only" | "project" | "full";
 export type Gender = "male" | "female";
@@ -30,6 +31,7 @@ export interface Message {
   id: string;
   role: "user" | "assistant" | "system" | "tool";
   text: string;
+  projectPath?: string;
   at: number;
   kind?: string;
   running?: boolean;
@@ -107,6 +109,7 @@ export interface Member {
   progress?: import("./progress").WorkProgress;
   queuedMessage?: string; // Legacy saves, migrated on load.
   queuedMessages?: { id: string; text: string; attachments?: Attachment[] }[];
+  routines?: import('./daily-routines').DailyRoutine[];
   chatSize?: ChatSize;
   companion?: boolean;
   dismissed?: boolean;
@@ -163,6 +166,7 @@ export interface OfficeState {
   loungeCompletions?: LoungeCompletion[];
   sharedNote?: {text:string;updatedAt:number|null};
   workspaceLayout?: WorkspaceLayout;
+  chatTextSize?: number;
   attachments?: Attachment[];
   teamRuns?: TeamRun[];
   version: 1;
@@ -191,6 +195,7 @@ export interface LoungeCompletion {
   departmentId:string;
   departmentName:string;
   summary:string;
+  messageId?: string | null;
   source:'personal'|'team'|'manager';
 }
 export interface ModelInfo {

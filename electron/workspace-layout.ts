@@ -1,5 +1,10 @@
 import type { WorkspaceLayout, WindowBounds } from './types';
 
+export const CHAT_TEXT_DEFAULT = 100;
+export const CHAT_TEXT_MIN = 80;
+export const CHAT_TEXT_MAX = 160;
+export const CHAT_TEXT_STEP = 10;
+
 // Fit the two workspace slots to the usable app area. If both readable minimum
 // sizes cannot fit, stack them without overlap and let the workspace scroll.
 export function fitWorkspaceLayout(width:number,height:number):Required<WorkspaceLayout>{

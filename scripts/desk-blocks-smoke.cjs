@@ -48,7 +48,45 @@ const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');require('node:readli
   await plate('south-center').focus();await page.keyboard.press('Enter');await dialog().waitFor();assert.equal(await dialog().evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);await page.waitForTimeout(300);await page.screenshot({path:'.test-artifacts/desk-blocks-editor.png',fullPage:true});await page.keyboard.press('Escape');
   for(let i=0;i<10;i++){const plus=page.getByRole('button',{name:'확대',exact:true});if(await plus.isDisabled())break;await plus.click();}assert.match(await page.locator('.zoom-control').innerText(),/200%/);await geometry();
   await app.close();app=await launch();page=await app.firstWindow();await select('개발 A');assert.equal(await plate('central-west').locator('span').innerText(),'팀 이름 입력');assert.equal(await plate('south-center').locator('span').innerText(),names[3]);await select('개발 B');assert.equal(await plate('central-west').locator('span').innerText(),'<다른 부서>');
+  const idea=page.getByRole('button',{name:'신사업 본부 아이디어 캐비닛 열기',exact:true});
+  assert.equal(await idea.count(),0);
+  await page.evaluate(project=>window.office.updateDepartment('a','신사업 본부',project),project);
+  await select('신사업 본부');
+  const cabinetGeometry=async()=>{
+   const issues=await idea.evaluate(button=>{
+    const scene=button.closest('.refined-scene'),journal=scene.querySelector('.journal-cabinet');
+    const ideaBox=button.getBoundingClientRect(),journalBox=journal.getBoundingClientRect();
+    const title=button.querySelector('span').getBoundingClientRect();
+    const overlap=(a,b)=>Math.min(a.right,b.right)-Math.max(a.left,b.left)>.5&&Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>.5;
+    const issues=[], sceneBox=scene.getBoundingClientRect();
+    const location=rect=>[rect.left-sceneBox.left,rect.top-sceneBox.top,rect.width,rect.height].map(value=>Math.round(value*10)/10);
+    if(Math.abs(ideaBox.left-journalBox.left)>.5||Math.abs(ideaBox.width-journalBox.width)>.5)issues.push(['cabinet column alignment',location(journalBox)]);
+    if(Math.min(ideaBox.top,title.top)<=Math.max(journalBox.bottom,journal.querySelector('span').getBoundingClientRect().bottom))issues.push('cabinet vertical separation');
+    const selector='.department-guidelines-board,.person-hitbox,.member-nametag,.status-bubble,.empty-seat,.vacation-float,.dismiss-float,.executive-memo,.desk-block-nameplate,.focus-meeting-control';
+    for(const target of scene.querySelectorAll(selector)){
+     const bounds=target.getBoundingClientRect();
+     if(overlap(ideaBox,bounds)||overlap(title,bounds))issues.push([target.className,target.getAttribute('aria-label'),location(bounds)]);
+    }
+    return {issues,scene:location(sceneBox),idea:location(ideaBox),title:location(title)};
+   });
+   assert.deepEqual(issues.issues,[],JSON.stringify(issues));
+   await idea.click({trial:true});
+  };
+  const resize=(width,height)=>app.evaluate(({BrowserWindow},size)=>BrowserWindow.getAllWindows()[0].setSize(...size),[width,height]);
+  await resize(1510,1100);await cabinetGeometry();
+  await page.locator('.refined-scene').screenshot({path:'.test-artifacts/idea-cabinet-alignment.png'});
+  await resize(760,900);await cabinetGeometry();
+  const increase=page.getByRole('button',{name:'확대',exact:true});
+  for(let i=0;i<10;i++)await increase.click();
+  await cabinetGeometry();
+  await page.getByRole('button',{name:'사무실 전체 보기',exact:true}).click();
+  await resize(640,540);
+  const decrease=page.getByRole('button',{name:'축소',exact:true});await decrease.click();await decrease.click();
+  await cabinetGeometry();
+  await idea.press('Enter');
+  await page.getByRole('dialog',{name:'신사업 본부 · 아이디어 캐비닛',exact:true}).waitFor();
+  await page.getByRole('button',{name:'신사업 본부 · 아이디어 캐비닛 닫기',exact:true}).click();
   const state=await page.evaluate(()=>window.office.snapshot());assert.ok(state.state.members.every(m=>m.instructionCount===0));assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().some(w=>w.isVisible()||w.isFocused())),false);
-  console.log('PASS: floor lettering matches existing room ink without boxes/badges, team terminology, previous saved names preserved, room labels retained, four editable teams, focus/keyboard/clear/discard, 20-character text, furniture separation and foreground visibility, 200% zoom/narrow screen, department isolation/conflict/restart, no model turns, hidden test window');
+  console.log('PASS: editable floor names, furniture separation, idea cabinet aligned below the journal and clickable at 80–200% zoom, department isolation/conflict/restart, no model turns, hidden test window');
  }finally{await app.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

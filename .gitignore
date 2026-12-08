@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-electron/
 release/
+/platform-projects/
 .DS_Store
 .test-artifacts/
 

@@ -26,12 +26,18 @@ export class DesktopThreadObserver implements ThreadObserver {
   private fallback: boolean;
   constructor(endpoint?: string, private timeout = 2500) {
     this.fallback = endpoint === undefined;
-    this.endpoint = endpoint || path.join(process.env.CODEX_HOME || homedir() + '/.codex', 'ipc', 'ipc.sock');
+    this.endpoint = endpoint || (process.platform === 'win32'
+      ? '\\\\.\\pipe\\codex-ipc'
+      : path.join(process.env.CODEX_HOME || path.join(homedir(), '.codex'), 'ipc', 'ipc.sock'));
   }
 
   private endpointPath() {
+    if (process.platform === 'win32') {
+      if (/^\\\\\.\\pipe\\[a-zA-Z0-9._-]+$/i.test(this.endpoint)) return this.endpoint;
+      throw new Error('로컬 ChatGPT 상태 파이프 경로를 확인해 주세요.');
+    }
     const candidates = [this.endpoint];
-    if (this.fallback && process.platform !== 'win32') candidates.push(path.join(tmpdir(), 'codex-ipc', `ipc-${process.getuid?.()}.sock`));
+    if (this.fallback) candidates.push(path.join(tmpdir(), 'codex-ipc', 'ipc-' + process.getuid?.() + '.sock'));
     let untrusted = false;
     for (const candidate of candidates) {
       try {

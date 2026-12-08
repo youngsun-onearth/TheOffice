@@ -1,16 +1,20 @@
 import { DesktopThreadObserver } from "./desktop-thread-observer";
 import { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeImage } from "electron";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { CodexClient, findCodex } from "./codex";
 import { Office } from "./office";
 import { ConversationFeed, officeView } from "./office-view";
+import { openLink } from "./open-link";
 import type { OfficeProgress, Snapshot, UsageSnapshot } from "./types";
 
 // Only isolated test launches opt in; normal Office windows keep their behavior.
 const backgroundTest = process.env.PIXEL_OFFICE_TEST_BACKGROUND === '1' && !!process.env.PIXEL_OFFICE_DATA;
+const windows = process.platform === "win32";
 if (backgroundTest && process.platform === 'darwin') app.setActivationPolicy('prohibited');
 app.setName("Pixel Office");
-app.setAboutPanelOptions({
+if (windows) app.setAppUserModelId("local.pixel-office.desktop");
+else app.setAboutPanelOptions({
   applicationName: "Pixel Office",
   applicationVersion: app.getVersion(),
   copyright: "A little office for your Codex development team",
@@ -29,6 +33,10 @@ const messages = (id: string) =>
 function sendConversation(updatedIds?: ReadonlySet<string>) {
   const patch = conversation.update(messages, updatedIds);
   if (patch) window?.webContents.send("office:conversation", patch);
+}
+function checkRoutines() {
+  if (!connecting && !quitting)
+    void office.runDueRoutines().catch(error => console.error("Office routine scheduler:", error.message));
 }
 
 async function connect() {
@@ -57,6 +65,7 @@ async function connect() {
     office.publish();
   } finally {
     connecting = false;
+    checkRoutines();
   }
 }
 
@@ -83,8 +92,12 @@ async function createWindow() {
     minWidth: 640,
     minHeight: 540,
     title: "Pixel Office",
-    titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 20, y: 18 },
+    ...(windows ? {
+      titleBarStyle: "hidden" as const,
+      titleBarOverlay: { color: "#f8fafa", symbolColor: "#24363a", height: 52 },
+      autoHideMenuBar: true,
+      icon: path.join(app.getAppPath(), "assets", "icon.png"),
+    } : { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 20, y: 18 } }),
     backgroundColor: "#f7f7f2",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -139,8 +152,11 @@ else {
   app.whenReady().then(async () => {
     client = new CodexClient();
     const localPackage = require(path.join(app.getAppPath(), "package.json"));
-    office = new Office(app.getPath("userData"), client, undefined,
-      localPackage.officeProject || path.resolve(__dirname, ".."));
+    const dataDir = app.getPath("userData");
+    const defaultProject = localPackage.portableBuild ? path.join(dataDir, "workspace")
+      : localPackage.officeProject || app.getAppPath();
+    if (localPackage.portableBuild) mkdirSync(defaultProject, { recursive: true });
+    office = new Office(dataDir, client, undefined, defaultProject);
     office.startSessionObserver(new DesktopThreadObserver(process.env.PIXEL_OFFICE_DESKTOP_IPC));
     office.on("change", (snapshot: Snapshot) => {
       window?.webContents.send("office:view-changed", officeView(snapshot));
@@ -174,6 +190,7 @@ else {
     });
     handle("office:setWorkspaceLayout", layout => office.setWorkspaceLayout(layout));
     handle("office:setChatSize", (id, size) => office.setChatSize(id, size));
+    handle("office:adjustChatTextSize", step => office.adjustChatTextSize(step));
     handle("office:createDepartment", (name, folder) =>
       office.createDepartment(name, folder),
     );
@@ -235,6 +252,7 @@ else {
     handle("office:saveAccountantGuidelines", (text, base) => office.saveAccountantGuidelines(text, base));
     handle("office:saveDepartmentTodo", (id, text, base) => office.saveDepartmentTodo(id, text, base));
     handle("office:readWorkLog", (id, logId) => office.readWorkLog(id, logId));
+    handle("office:readWorkLogs", (id, logIds) => office.readWorkLogs(id, logIds));
     handle("office:acknowledgeWorkResults", (id, resultIds) => office.acknowledgeWorkResults(id, resultIds));
     handle("office:importAttachments", (id, files) => office.importAttachments(id,files,data=>{
       const image=nativeImage.createFromBuffer(data);
@@ -243,7 +261,10 @@ else {
       return 'data:image/jpeg;base64,'+image.resize({width:Math.max(1,Math.round(size.width*scale)),height:Math.max(1,Math.round(size.height*scale))}).toJPEG(70).toString('base64');
     }));
     handle("office:revealAttachment", id => shell.showItemInFolder(office.attachment(id).path));
+    handle("office:openLink", (href, baseDirectory) => openLink(shell, href, baseDirectory));
     handle("office:queueMessage", (id, text, queuedId, attachments) => office.queueMessage(id, text, queuedId, attachments));
+    handle("office:saveRoutine", (id, settings, routineId) => office.saveRoutine(id, settings, routineId));
+    handle("office:deleteRoutine", (id, routineId) => office.deleteRoutine(id, routineId));
     handle("office:send", async (id, text, attachments) => {
       await office.checkMemberConnection(id);
       const m = office.member(id);
@@ -258,7 +279,7 @@ else {
         .send(id, text, undefined, attachments)
         .catch((e) => console.error("Office turn:", e.message));
     });
-    handle("office:retire", (id) => {
+    handle("office:takeVacation", (id) => {
       const m = office.member(id);
       if (office.connection.status !== "connected")
         throw new Error("Codex 연결을 확인해 주세요.");
@@ -267,8 +288,8 @@ else {
       if (!["idle", "error"].includes(m.status))
         throw new Error("진행 중인 업무를 먼저 마쳐 주세요.");
       void office
-        .retire(id)
-        .catch((e) => console.error("Office retirement:", e.message));
+        .takeVacation(id)
+        .catch((e) => console.error("Office vacation:", e.message));
     });
     handle("office:linkErin", (threadId, project, messages) =>
       office.linkErin(threadId, project, messages),
@@ -294,12 +315,14 @@ else {
       const result = await dialog.showOpenDialog(window!, {
         title: "Codex CLI 실행 파일 선택",
         properties: ["openFile", "showHiddenFiles"],
+        ...(windows ? { filters: [{ name: "Codex 실행 파일", extensions: ["exe"] }] } : {}),
       });
       if (result.canceled) return;
       office.state.codexPath = result.filePaths[0];
       office.publish();
       await connect();
     });
+    handle("office:setOfficeProject", folder => office.setOfficeProject(folder));
     handle("office:openProject", (id) =>
       shell.openPath(office.department(id).projectPath),
     );
@@ -319,11 +342,10 @@ else {
         {
           label: "Pixel Office",
           submenu: [
-            { role: "about" },
-            { type: "separator" },
-            { role: "hide" },
-            { role: "hideOthers" },
-            { role: "unhide" },
+            ...(windows ? [{ label: "Pixel Office 정보", click: () => {
+              if (window) void dialog.showMessageBox(window, { message: "Pixel Office", detail: app.getVersion() });
+            } }] : [{ role: "about" as const }, { type: "separator" as const },
+              { role: "hide" as const }, { role: "hideOthers" as const }, { role: "unhide" as const }]),
             { type: "separator" },
             { role: "quit" },
           ],
@@ -353,12 +375,16 @@ else {
         },
         {
           label: "윈도우",
-          submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "front" }],
+          submenu: windows ? [{ role: "minimize" }, { role: "togglefullscreen" }]
+            : [{ role: "minimize" }, { role: "zoom" }, { role: "front" }],
         },
       ]),
     );
     await createWindow();
     void connect();
+    const routinePoll = setInterval(checkRoutines, 1000);
+    routinePoll.unref();
+    app.once("will-quit", () => clearInterval(routinePoll));
     const sessionPoll = setInterval(() => void office.observeExternalSessions().catch(e => console.error("Session observer:", e.message)), 5000);
     sessionPoll.unref();
     const usagePoll = setInterval(() => void office.refreshUsage(), 60000);

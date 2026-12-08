@@ -243,7 +243,7 @@ export function buildAtrium(width: number, depth: number) {
     seam.rotation.y = -angle;
   }
   const back = point({x: 320, y: atriumPlan.floorTop + 12});
-  const board = sign('오늘 완료 업무', '전 부서', 2.13, .69, true);
+  const board = sign('완료 업무', '전 부서', 2.13, .69, true);
   board.position.set(back.x, 1.61, back.z);
   box('#495a60', back.x, 1.61, back.z - .04, 2.21, .75, .07);
 

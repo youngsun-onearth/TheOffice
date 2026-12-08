@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { X, Save, RefreshCw, Pencil, BookOpen } from 'lucide-react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import OfficeMarkdown from './OfficeMarkdown';
 import { api, type Department, type GuidelinesFile } from './api';
 
 export default function DepartmentGuidelines({department,accountant=false,onClose}:{department?:Department;accountant?:boolean;onClose:()=>void}) {
@@ -38,7 +37,7 @@ export default function DepartmentGuidelines({department,accountant=false,onClos
     <header><div><h2>{accountant?'경리 지침':'부서 지침 게시판'}</h2><p>{subject} · 프로젝트 AGENTS.md</p></div><button className="icon-button" aria-label={`${scope} 닫기`} disabled={saving} onClick={close}><X size={18}/></button></header>
     <p className="todo-path">{file?.path || '프로젝트 지침을 불러오는 중…'}</p>
     <div className="guidelines-tabs" role="group" aria-label={`${scope} 보기 방식`}><button className="button" aria-pressed={!editing} onClick={()=>setEditing(false)}><BookOpen size={13}/>읽기</button><button className="button" aria-pressed={editing} disabled={!file||saving} onClick={()=>setEditing(true)}><Pencil size={13}/>수정</button></div>
-    {editing?<textarea aria-label={`${scope} 내용`} disabled={!file||saving} value={draft} placeholder={`# ${scope}\n\n프로젝트의 작업 규칙과 검증 기준을 작성하세요.`} onChange={e=>{setDraft(e.target.value);setNotice('');}} onKeyDown={e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='s'){e.preventDefault();void save();}}}/>:<article className="guidelines-preview" aria-label={`${scope} 원문`}>{draft.trim()?<Markdown remarkPlugins={[remarkGfm]}>{draft}</Markdown>:<p>{file?`아직 ${scope}이 없습니다. 수정에서 작성한 뒤 저장해 주세요.`:`${scope}을 불러오는 중…`}</p>}</article>}
+    {editing?<textarea aria-label={`${scope} 내용`} disabled={!file||saving} value={draft} placeholder={`# ${scope}\n\n프로젝트의 작업 규칙과 검증 기준을 작성하세요.`} onChange={e=>{setDraft(e.target.value);setNotice('');}} onKeyDown={e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='s'){e.preventDefault();void save();}}}/>:<article className="guidelines-preview" aria-label={`${scope} 원문`}>{draft.trim()?<OfficeMarkdown baseDirectory={file?.path.slice(0, file.path.lastIndexOf('/') + 1)}>{draft}</OfficeMarkdown>:<p>{file?`아직 ${scope}이 없습니다. 수정에서 작성한 뒤 저장해 주세요.`:`${scope}을 불러오는 중…`}</p>}</article>}
     {error&&<p className="notes-error" role="alert">{error}</p>}
     <p role="status">{notice||(dirty?'저장하지 않은 변경 사항':file?.exists?'프로젝트 AGENTS.md와 연결됨':file?'저장하면 프로젝트에 AGENTS.md를 생성합니다.':'')}</p>
     <footer><button className="button" disabled={saving} onClick={()=>void reload()}><RefreshCw size={13}/>새로고침</button><button className="button primary" disabled={saving||!file||(!dirty&&file.exists)} onClick={()=>void save()}><Save size={13}/>지침 저장</button></footer>

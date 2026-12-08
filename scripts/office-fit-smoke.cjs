@@ -87,7 +87,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     assert.equal(await page.locator('.zoom-control > span').innerText(),'100%');await assertFit();
     await page.getByRole('button',{name:'검증 팀원 대화 열기',exact:true}).click();await assertFit();
     await page.getByRole('button',{name:'대화 닫기',exact:true}).click();await assertFit();
-    await page.getByRole('button',{name:'부서 이름 수정',exact:true}).click();
+    await page.getByRole('button',{name:'부서 설정',exact:true}).click();
     await page.getByRole('textbox',{name:'부서 이름',exact:true}).fill('이름 변경 완료');
     await page.getByRole('button',{name:'저장',exact:true}).click();
     await stateWhen(page,s=>s.state.departments[0].name==='이름 변경 완료');
@@ -95,8 +95,23 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     assert.equal(state.departments[0].id,d.id);
     assert.equal(state.departments[0].projectPath,d.projectPath);
     assert.equal(state.members[0].id,member.id);
+    const nextProject=path.join(root,'새 프로젝트');
+    fs.mkdirSync(nextProject);
+    await app.evaluate(({dialog},folder)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[folder]});},nextProject);
+    await page.getByRole('button',{name:'부서 설정',exact:true}).click();
+    const settings=page.getByRole('dialog',{name:'부서 설정',exact:true});
+    await settings.getByRole('button',{name:'프로젝트 폴더 선택',exact:true}).click();
+    await settings.getByText(nextProject,{exact:true}).waitFor();
+    await settings.screenshot({path:'.test-artifacts/office-project-switch.png',animations:'disabled'});
+    await settings.getByRole('button',{name:'저장',exact:true}).click();
+    const moved=await stateWhen(page,s=>s.state.departments[0].projectPath===fs.realpathSync(nextProject));
+    assert.equal(moved.state.members[0].id,member.id);
+    assert.equal(moved.state.departments[1].projectPath,other.projectPath);
+    await page.getByRole('button',{name:'부서 설정',exact:true}).click();
+    await settings.getByText(fs.realpathSync(nextProject),{exact:true}).waitFor();
+    await settings.getByRole('button',{name:'취소',exact:true}).click();
     await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1510,980));await assertFit();
     await page.screenshot({path:'.test-artifacts/office-fit-rename.png'});
-    console.log('PASS: scene fills available area at four sizes, scales to 200%, scrolls, resets and refits on resize, department switch and chat open; rename preserves project and members');
+    console.log('PASS: office resize and zoom, department rename, and changing a staffed department project through preferences');
   }finally{await app.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

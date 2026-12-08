@@ -74,7 +74,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     page.setDefaultTimeout(15000);
     await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].setContentSize(1510,1100));
     await wait(page,s=>s.connection.models.length>0);
-    const openBuilding = () => page.getByRole('button',{name:'건물 전체',exact:true}).click();
+    const openBuilding = async () => {
+      await page.getByRole('button',{name:'건물 전체',exact:true}).click();
+      await page.getByText('3D 건물을 불러오는 중입니다.',{exact:true}).waitFor({state:'hidden',timeout:60000});
+    };
     const floors = () => page.getByRole('list',{name:'Office 층별 현황'});
     const floor = number => floors().locator(`[data-floor="${number}"] button`);
     const floorNumbers = () => floors().locator('[data-floor]').evaluateAll(items=>items.map(item=>Number(item.dataset.floor)));
@@ -160,12 +163,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const alignedAtRest = await assertAlignedCards();
     await page.waitForFunction(() => document.querySelectorAll('.building-occupants [data-typing="true"]').length === 3);
     const captureMotion = async () => {
-      const frames = [];
-      for (let frame = 0; frame < 4; frame++) {
-        frames.push(await canvas.screenshot());
-        await page.waitForTimeout(135);
+      const first = await canvas.screenshot();
+      // Capture time varies across architectures. Jitter the samples to avoid
+      // repeatedly landing on the same pose of the two-frame cycle.
+      for (const delay of [70, 135, 205, 95, 280]) {
+        await page.waitForTimeout(delay);
+        if (!(await canvas.screenshot()).equals(first)) return true;
       }
-      return frames.slice(1).some(frame => !frame.equals(frames[0]));
+      return false;
     };
     assert.equal(await captureMotion(), true, 'working sprites should update the actual canvas');
     await page.emulateMedia({reducedMotion:'reduce'});

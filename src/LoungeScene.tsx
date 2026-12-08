@@ -77,7 +77,7 @@ export default function LoungeScene({count,guard,onBoard,onNote,meeting,onMeetin
         {layers.sort((a,b)=>a.depth-b.depth).map(layer=><g key={layer.id} data-lounge-object={layer.id} data-depth={layer.depth}>{layer.node}</g>)}
 
       </svg>
-      <button className="lounge-wall-board" style={{top:`${(30-sceneTop)/sceneHeight*100}%`,height:`${60/sceneHeight*100}%`}} onClick={onBoard}><ClipboardCheck size={15}/><strong>오늘 완료 업무</strong><span>{count}건 · 전 부서</span></button>
+      <button className="lounge-wall-board" style={{top:`${(30-sceneTop)/sceneHeight*100}%`,height:`${60/sceneHeight*100}%`}} onClick={onBoard}><ClipboardCheck size={15}/><strong>완료 업무</strong><span>{count}건 · 전 부서</span></button>
       <button className="lounge-note-prop" style={{top:`${(table.y+35-sceneTop)/sceneHeight*100}%`}} onClick={onNote}><StickyNote size={13}/><span>통합 메모장</span></button>
       {!guard&&<button className="lounge-empty-guard" style={{top:`${(275-sceneTop)/sceneHeight*100}%`}} onClick={()=>setHiring(true)}><Plus size={12}/>경비원 고용</button>}
       {!gathering&&<span className="lounge-guard-label"><ShieldCheck size={12}/><strong>{guard?.name||'경비원 미고용'}</strong><span>{guard?(moving?'이동 중':seated?'데스크 착석 중':'대기 중'):'캐릭터를 선택해 고용하세요'}</span></span>}

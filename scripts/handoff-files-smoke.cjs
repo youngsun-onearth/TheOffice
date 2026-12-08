@@ -33,7 +33,7 @@ const rl=require('node:readline');const send=x=>process.stdout.write(JSON.string
   const incoming=await page.evaluate(async ({large})=>window.office.hire('department','Dwight Schrute','개발','test','project','developer',{gender:'male',style:2},large),{large});
   s=await stateWhen(page,s=>s.state.members.find(m=>m.id===incoming.id)?.status==='idle'&&!s.state.members.find(m=>m.id===incoming.id)?.journey);
   const predecessor=s.state.members.find(m=>m.id===incoming.id);assert.equal(predecessor.previousHandoff.text,largeText);
-  await page.evaluate(id=>window.office.retire(id),incoming.id);
+  await page.evaluate(id=>window.office.takeVacation(id),incoming.id);
   s=await stateWhen(page,s=>s.state.archives.some(m=>m.id===incoming.id)&&s.state.members.some(m=>m.seat===predecessor.seat&&m.id!==incoming.id&&m.status==='idle'&&!m.journey));
   const successor=s.state.members.find(m=>m.seat===predecessor.seat);assert.deepEqual(successor.appearance,predecessor.appearance);assert.equal(successor.color,predecessor.color);assert.equal(successor.name,predecessor.name);assert.notEqual(successor.threadId,predecessor.threadId);
   await app.close();app=await launch();page=await app.firstWindow();s=await stateWhen(page,s=>s.connection.status==='connected');assert.equal(s.state.members.some(m=>m.companion),false);assert.equal(s.state.archives.find(m=>m.id===erinId).handoff,undefined);assert.equal(fs.existsSync(file),false);assert.equal(s.state.departments[0].note.text,'유지할 메모');assert.deepEqual(errors,[]);console.log('PASS: legacy migration, department/Office destinations, automatic Markdown creation, same-file refresh, real Trash deletion/cancel, Erin dismissal without successor, archive deletion and restart persistence. No real model turns.');

@@ -40,7 +40,7 @@ test('external work appears as working and blocks local commands without creatin
   await office.observeExternalSessions();assert.equal(m.status,'working');assert.equal(m.externalSession?.state,'working');
   assert.match(m.externalSession!.label,/ChatGPT에서 업무 중/);
   await assert.rejects(office.send(m.id,'새 업무'),/ChatGPT/);
-  await assert.rejects(office.retire(m.id),/외부 세션/);
+  await assert.rejects(office.takeVacation(m.id),/외부 세션/);
   assert.throws(()=>office.setAccess(m.id,'full'),/업무/);
   assert.throws(()=>office.queueMessage(m.id,'예약'),/ChatGPT/);
   await assert.rejects(office.interrupt(m.id),/ChatGPT/);

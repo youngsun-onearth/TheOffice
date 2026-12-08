@@ -208,7 +208,7 @@ async function waitSnapshot(page, predicate, timeout = 120000) {
       await page.getByLabel("팀원 Codex 모델").selectOption(m.model);
     }
     await page
-      .getByRole("button", { name: "하늘 퇴사 처리", exact: true })
+      .getByRole("button", { name: "하늘 휴가 보내기", exact: true })
       .click();
     const replaced = await waitSnapshot(page, (s) => {
       const m = s.state.members[0];

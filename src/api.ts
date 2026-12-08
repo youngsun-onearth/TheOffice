@@ -15,6 +15,7 @@ import type {
   TeamRun,
   RoleProfile,
 } from "../electron/types";
+import type { DailyRoutine, RoutineSettings } from "../electron/daily-routines";
 export type {
   WindowBounds,
   WorkspaceLayout,
@@ -42,6 +43,10 @@ export type {
 export interface TodoFile { path: string; text: string; exists: boolean; }
 export interface GuidelinesFile { path: string; text: string; exists: boolean; }
 export interface OfficeAPI {
+  readonly platform: string;
+  setOfficeProject(folder: string): Promise<void>;
+  saveRoutine(id: string, settings: RoutineSettings, routineId?: string): Promise<DailyRoutine>;
+  deleteRoutine(id: string, routineId: string): Promise<void>;
   startVenture(request:import('../electron/venture-types').VentureRequest):Promise<string>;
   stopVenture(id:string):Promise<void>;
   setDeskBlockNames(id:string,names:import('../electron/desk-blocks').DeskBlockNames,base:import('../electron/desk-blocks').DeskBlockNames):Promise<void>;
@@ -75,6 +80,7 @@ export interface OfficeAPI {
   chooseHandoff(): Promise<Handoff | null>;
   setWorkspaceLayout(layout: import("../electron/types").WorkspaceLayout): Promise<void>;
   setChatSize(id: string, size: ChatSize): Promise<void>;
+  adjustChatTextSize(step: -1 | 0 | 1): Promise<void>;
   createDepartment(name: string, folder: string): Promise<Department>;
   updateDepartment(id: string, name: string, folder: string): Promise<void>;
   deleteDepartment(id: string): Promise<void>;
@@ -102,9 +108,11 @@ export interface OfficeAPI {
   setAccess(id: string, access: AccessLevel): Promise<void>;
   refreshUsage(): Promise<void>;
   send(id: string, text: string, attachments?: string[]): Promise<void>;
+  openLink(href: string, baseDirectory?: string): Promise<void>;
   importAttachments(id: string, files: import("../electron/types").AttachmentUpload[]): Promise<import("../electron/types").Attachment[]>;
   revealAttachment(id: string): Promise<void>;
   readWorkLog(id: string, logId: string): Promise<void>;
+  readWorkLogs(id: string, logIds: string[]): Promise<void>;
   acknowledgeWorkResults(id: string, resultIds: string[]): Promise<void>;
   queueMessage(id: string, text?: string, queuedId?: string, attachments?: string[]): Promise<void>;
   dismiss(id: string): Promise<void>;
@@ -114,7 +122,7 @@ export interface OfficeAPI {
     projectPath: string,
     messages: import("./api").Message[],
   ): Promise<Member>;
-  retire(id: string): Promise<void>;
+  takeVacation(id: string): Promise<void>;
   interrupt(id: string): Promise<void>;
   answerUserQuestion(id:string,answers:Record<string,string>):Promise<void>;
   approve(id: string, accept: boolean): Promise<void>;

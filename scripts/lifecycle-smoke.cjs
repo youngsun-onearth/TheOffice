@@ -1,7 +1,6 @@
 const { _electron: electron } = require("./test-electron.cjs");
 const fs = require("node:fs"),
   path = require("node:path"),
-  os = require("node:os"),
   assert = require("node:assert/strict");
 async function stateWhen(page, check, timeout = 60000) {
   const end = Date.now() + timeout;
@@ -13,16 +12,43 @@ async function stateWhen(page, check, timeout = 60000) {
   throw new Error("State timeout");
 }
 (async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "office-cast-")),
-    project = path.join(root, "project");
+  const root = fs.mkdtempSync(path.join(process.cwd(), ".test-artifacts/lifecycle-ui-")),
+    project = path.join(root, "project"), data = path.join(root, "data"),
+    stub = path.join(root, "codex-stub"), turns = path.join(root, "turns.jsonl");
   fs.mkdirSync(project);
-  fs.writeFileSync(
-    path.join(project, "README.md"),
-    "# Animation verification\nNo project work has been assigned.\n",
-  );
-  const env = { ...process.env, PIXEL_OFFICE_DATA: path.join(root, "data") };
+  fs.mkdirSync(data);
+  fs.writeFileSync(stub, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const send = message => process.stdout.write(JSON.stringify(message) + '\\n');
+let sequence = 0;
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const message = JSON.parse(line);
+  if (message.id === undefined) return;
+  const { params, method } = message;
+  let result = {};
+  if (method === 'model/list') result = { data: [{ id: 'test', model: 'test', displayName: 'Test', isDefault: true }], nextCursor: null };
+  if (method === 'account/read') result = { account: { type: 'chatgpt', email: 'isolated@test' } };
+  if (method === 'thread/start') result = { thread: { id: 'thread-' + (++sequence) } };
+  if (method === 'thread/resume') result = { thread: { id: params.threadId } };
+  if (method === 'turn/start') {
+    const id = 'turn-' + (++sequence), { threadId } = params;
+    const prompt = params.input[0].text;
+    const text = prompt.startsWith('다음 세션') ? '# 복귀 인수인계\\n테스트 기능 작업을 마쳤습니다.' : '확인했습니다.';
+    fs.appendFileSync(${JSON.stringify(turns)}, JSON.stringify({ threadId, prompt, sandbox: params.sandboxPolicy.type }) + '\\n');
+    result = { turn: { id } };
+    setTimeout(() => {
+      send({ method: 'item/completed', params: { threadId, turnId: id, item: { id: 'answer-' + id, type: 'agentMessage', text, phase: 'final_answer' } } });
+      send({ method: 'turn/completed', params: { threadId, turn: { id, status: 'completed' } } });
+    }, 30);
+  }
+  send({ id: message.id, result });
+});
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(data, "office.json"), JSON.stringify({version:1,departments:[],members:[],archives:[],activities:[],officeProject:project,codexPath:stub}));
+  const env = { ...process.env, PIXEL_OFFICE_DATA: data, PIXEL_OFFICE_DESKTOP_IPC: path.join(root, "unused.sock") };
   delete env.ELECTRON_RUN_AS_NODE;
-  const app = await electron.launch({ args: ["."], env });
+  const app = await electron.launch({ executablePath: process.env.OFFICE_TEST_APP, args: process.env.OFFICE_TEST_APP ? [] : ["."], env });
   const errors = [];
   try {
     const page = await app.firstWindow();
@@ -76,16 +102,15 @@ async function stateWhen(page, check, timeout = 60000) {
       page,
       (s) => s.state.members[0] && !s.state.members[0].journey,
     );
-    await page
-      .getByRole("button", { name: "Dwight Schrute 퇴사 처리", exact: true })
-      .click();
-    await stateWhen(
-      page,
-      (s) => s.state.members[0]?.status === "retiring",
-      90000,
-    );
-    assert.equal(await actor().getAttribute("data-phase"), "packing");
-    assert.equal(await actor().locator(".packing-box").count(), 1);
+    await page.evaluate(id => window.office.send(id, "휴가 전 작업 원문"), member.id);
+    const workingSession = await stateWhen(page, s => s.state.members[0]?.status === 'idle' && s.state.members[0].instructionCount === 1);
+    const originalThread = workingSession.state.members[0].threadId;
+    await page.getByRole("button", { name: "Dwight Schrute 대화 열기", exact: true }).click();
+    await page.getByRole("button", { name: "Dwight Schrute 휴가 보내기", exact: true }).click();
+    const departing = await stateWhen(page, s => s.state.members[0]?.status === "vacation");
+    const journey = departing.state.members[0].journey;
+    assert.equal(journey.kind, "vacation-departure");
+    assert.equal(journey.walkStartsAt, journey.startedAt);
     const aligned = async () => {
       const drift = await actor().evaluate((g) => {
         const svg = g.ownerSVGElement,
@@ -99,17 +124,13 @@ async function stateWhen(page, check, timeout = 60000) {
       });
       assert.ok(drift < 8, `sprite alignment ${drift}`);
     };
-    await aligned();
-    await page
-      .locator(".room-art")
-      .screenshot({ path: ".test-artifacts/16-packing-box.png" });
     await page.waitForFunction(
       (id) =>
         document.querySelector(`[data-member-id="${id}"]`)?.dataset.phase ===
         "walking",
       member.id,
     );
-    assert.equal(await actor().locator(".carried-box").count(), 1);
+    assert.equal(await actor().locator(".packing-box, .carried-box").count(), 0);
     await aligned();
     const before = await actor().getAttribute("data-x");
     await page.waitForTimeout(500);
@@ -117,7 +138,7 @@ async function stateWhen(page, check, timeout = 60000) {
     assert.notEqual(before, after);
     await page
       .locator(".room-art")
-      .screenshot({ path: ".test-artifacts/17-walking-out.png" });
+      .screenshot({ path: ".test-artifacts/vacation-walking-out.png" });
     const arriving = await stateWhen(
       page,
       (s) =>
@@ -130,6 +151,8 @@ async function stateWhen(page, check, timeout = 60000) {
     assert.deepEqual(next.appearance, member.appearance);
     assert.equal(next.color, member.color);
     assert.equal(next.name, member.name);
+    assert.equal(next.seat, member.seat);
+    assert.deepEqual(next.journey.route[0], journey.route.at(-1));
     assert.equal(
       await page
         .locator(`[data-member-id="${next.id}"]`)
@@ -139,7 +162,7 @@ async function stateWhen(page, check, timeout = 60000) {
     await page.waitForTimeout(300);
     await page
       .locator(".room-art")
-      .screenshot({ path: ".test-artifacts/18-newcomer-greeting.png" });
+      .screenshot({ path: ".test-artifacts/vacation-return-greeting.png" });
     const complete = await stateWhen(
       page,
       (s) =>
@@ -149,19 +172,44 @@ async function stateWhen(page, check, timeout = 60000) {
       90000,
     );
     assert.equal(complete.state.archives[0].id, member.id);
+    assert.equal(complete.state.archives[0].threadId, originalThread);
     assert.ok(complete.state.members[0].hasOnboarded);
     assert.ok(complete.state.members[0].threadId);
     assert.notEqual(
       complete.state.members[0].threadId,
       complete.state.archives[0].threadId,
     );
+    const calls = fs.readFileSync(turns, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].threadId, complete.state.members[0].threadId);
+    assert.equal(calls[2].sandbox, "readOnly");
+    assert.match(calls[2].prompt, /^당신은 휴가에서 복귀한 팀원입니다[\s\S]*<previous_handoff>[\s\S]*복귀 인수인계/);
+    const sessions = page.getByRole("combobox", { name: "팀원 대화 기록", exact: true });
+    await page.getByText("Dwight Schrute 님이 휴가에서 돌아왔습니다. 새 대화 세션에서 인수인계 문서를 확인합니다.", {exact:true}).waitFor();
+    assert.equal(await sessions.inputValue(), next.id);
+    await sessions.selectOption(member.id);
+    await page.getByText("휴가 전 작업 원문", { exact:true }).waitFor();
+    await page.getByRole("button", { name:"회사 라운지", exact:true }).click();
+    const board = page.getByRole("region", { name:"완료 업무 게시판", exact:true });
+    await board.getByRole("button", { name:/Dwight Schrute 확인했습니다/ }).click();
+    await page.locator(".message-jump-target").filter({ hasText:"휴가 전 작업 원문" }).waitFor();
+    assert.equal(await sessions.inputValue(), member.id);
+    await sessions.selectOption(next.id);
+
+    const returningActor = page.locator(`[data-member-id="${next.id}"]`);
+    await page.getByRole("button", { name: "Dwight Schrute 해고", exact: true }).click();
+    await stateWhen(page, s => s.state.members[0]?.journey?.kind === "departure");
+    await returningActor.locator(".packing-box").waitFor();
+    await returningActor.locator(".carried-box").waitFor();
+    const dismissed = await stateWhen(page, s => s.state.members.length === 0);
+    assert.equal(dismissed.state.archives.find(m => m.id === next.id).dismissed, true);
     assert.deepEqual(errors, []);
     console.log(
-      "PASS actual Codex lifecycle: greeting through entrance, opposite walk frames, pack box, carry to door, replacement enters and greets, fresh session reads handoff then waits.",
+      "PASS: vacation walks out without a box, the same character returns and reads the handoff in a fresh read-only session, the prior chat stays accessible, and dismissal still packs and vacates the seat.",
     );
     console.log("Test data:", root);
   } finally {
-    await app.evaluate(({ app }) => app.exit());
+    await app.close();
   }
 })().catch((e) => {
   console.error(e);

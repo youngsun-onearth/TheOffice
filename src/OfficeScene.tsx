@@ -14,7 +14,7 @@ import {
   type ReactNode,
 } from "react";
 import {
-  LogOut,
+  Plane,
   UserRoundX,
   Plus,
   StickyNote,
@@ -47,6 +47,7 @@ import {
   desks,
   walls,
   focusMeetingIsland,
+  journalCabinet,
   findPath,
   isWalkable,
   type Point,
@@ -56,6 +57,11 @@ export { Avatar } from "./Characters";
 export const officeSeats = stations
   .filter((s) => s.position === "developer")
   .map((s) => s.point);
+const ideaCabinet = { ...journalCabinet, y: journalCabinet.y + journalCabinet.h + 66, h: 64 };
+const cabinetStyle = ({ x, y, w, h }: Rect) => ({
+  left: `${x / WORLD * 100}%`, top: `${y / WORLD * 100}%`,
+  width: `${w / WORLD * 100}%`, height: `${h / WORLD * 100}%`,
+});
 export const statusLabels: Record<Member["status"], string> = {
   idle: "지시 대기",
   working: "업무 중",
@@ -63,7 +69,8 @@ export const statusLabels: Record<Member["status"], string> = {
   onboarding: "인수인계 확인",
   approval: "승인 대기",
   question: "대표 답변 대기",
-  retiring: "짐 정리 · 퇴사",
+  retiring: "퇴장 중",
+  vacation: "휴가 이동 중",
   error: "확인 필요",
 };
 function Label({
@@ -377,7 +384,7 @@ function roomFurniture(id: string, hasDepartment: boolean, occupied: ReadonlySet
     { x: 480, y: 100, w: 45, h: 45 },
     { x: 600, y: 105, w: 90, h: 30 },
     { x: 660, y: 370, w: 240, h: 25 },
-    { x: 1025, y: 430, w: 48, h: 120 },
+    journalCabinet,
     { x: 130, y: 1050, w: 220, h: 28 },
   ].forEach((p, i) =>
     layers.push({ y: p.y + p.h, key: `cab${i}`, node: <Cabinet {...p} /> }),
@@ -465,7 +472,7 @@ export default function OfficeScene({
   onSelect,
   onReadResults,
   onHire,
-  onRetire,
+  onVacation,
   onDismiss,
   departmentName,
   department,
@@ -491,7 +498,7 @@ export default function OfficeScene({
   onSelect: (id: string) => void;
   onReadResults: (id: string, resultIds: string[]) => void;
   onHire: (position?: Position, seat?: number) => void;
-  onRetire: (id: string) => void;
+  onVacation: (id: string) => void;
   onDismiss: (id: string) => void;
   departmentName: string;
   department?: Department;
@@ -573,7 +580,7 @@ export default function OfficeScene({
       (m.companion || m.position === "accountant") &&
       companionEntering &&
       !m.journey &&
-      !["retiring", "onboarding"].includes(m.status)
+      !["retiring", "vacation", "onboarding"].includes(m.status)
     )
       poses.set(m.id, journeyPose(companionEntry, journeyClock));
   }
@@ -889,8 +896,10 @@ export default function OfficeScene({
                   <i />
                   {m.journey?.kind === 'user-visit' ? '대표에게 질문 · 답변 대기' : m.journey?.kind === 'user-return' ? '대표 답변 후 복귀' : m.journey?.kind === 'share' ? `${m.journey.recipientName}에게 완료 공유` : m.journey?.kind === 'share-return' ? '완료 공유 후 복귀' : m.journey?.kind === 'report' ? (m.journey.purpose === 'question' ? '팀장에게 질문' : '팀장에게 업무 보고') : m.journey?.kind === 'return' ? (m.journey.purpose === 'question' ? '질문 후 자리로 복귀' : '보고 후 자리로 복귀') : pose?.packing
                     ? "짐을 챙기는 중"
+                    : m.journey?.kind === 'vacation-departure'
+                      ? '휴가 다녀올게요!'
                     : pose?.waving
-                      ? "안녕하세요! 👋"
+                      ? m.journey?.kind === 'arrival' && m.generation > 1 ? '돌아왔어요! 👋' : '안녕하세요! 👋'
                       : pose?.walking
                         ? m.journey?.kind === "departure"
                           ? "잘 지내세요!"
@@ -903,16 +912,16 @@ export default function OfficeScene({
                   onClick={() => onSelect(m.id)}
                 />
                 <button
-                  className="retire-float"
-                  title="인수인계 후 새 팀원으로 교체"
-                  aria-label={`${m.name} 퇴사 처리`}
+                  className="vacation-float"
+                  title="휴가 복귀 후 새 대화에서 인수인계 확인"
+                  aria-label={`${m.name} 휴가 보내기`}
                   disabled={
                     !!m.externalSession || !!m.journey || !["idle", "error"].includes(m.status)
                   }
-                  onClick={() => onRetire(m.id)}
+                  onClick={() => onVacation(m.id)}
                 >
-                  <LogOut size={10} />
-                  <span>퇴사</span>
+                  <Plane size={10} />
+                  <span>휴가</span>
                 </button>
                   <button
                     className="dismiss-float"
@@ -995,7 +1004,8 @@ export default function OfficeScene({
               onMeeting(playerRef.current,new Map([...poses].map(([id,pose])=>[id,pose.point])));
             }}/>
           </div>}
-          {onVentureCabinet&&<button type="button" className="manager-team-cabinet venture-cabinet-prop" onClick={onVentureCabinet}
+          {department && <button className="journal-cabinet" style={cabinetStyle(journalCabinet)} onClick={onJournal} aria-label="캐비닛 업무일지 열기" title="팀원별 업무일지"><span>업무일지</span></button>}
+          {onVentureCabinet&&<button type="button" className="manager-team-cabinet venture-cabinet-prop" style={cabinetStyle(ideaCabinet)} onClick={onVentureCabinet}
             aria-label="신사업 본부 아이디어 캐비닛 열기" title="보관된 신사업 아이디어">
             <svg viewBox="0 0 65 85" aria-hidden="true" shapeRendering="crispEdges">
               <rect x="4" y="4" width="60" height="80" fill="#33483d44"/>
@@ -1008,7 +1018,6 @@ export default function OfficeScene({
           {department && <button className="executive-memo manager-todo" style={{left:`${285 / WORLD * 100}%`,top:`${285 / WORLD * 100}%`}} onClick={onTodo}><StickyNote size={12}/>To-Do</button>}
           {department && <button className="executive-memo erin-memo" style={{ left: `${(190 / WORLD) * 100}%`, top: `${(700 / WORLD) * 100}%` }} onClick={onErinNote}><StickyNote size={12} />에린 메모</button>}
           {department&&<button className="executive-memo accountant-guidelines" style={{left:`${320/WORLD*100}%`,top:`${520/WORLD*100}%`}} onClick={onAccountantGuidelines} aria-label="경리 지침 열기" title="Office 프로젝트 AGENTS.md"><StickyNote size={11}/>경리 지침</button>}
-          {department && <button className="journal-cabinet" style={{ left: `${1025/WORLD*100}%`, top: `${430/WORLD*100}%`, width: `${48/WORLD*100}%`, height: `${120/WORLD*100}%` }} onClick={onJournal} aria-label="캐비닛 업무일지 열기" title="팀원별 업무일지"><span>업무일지</span></button>}
           {department&&<button className="manager-team-cabinet" style={{left:`${475/WORLD*100}%`,top:`${88/WORLD*100}%`,width:`${65/WORLD*100}%`,height:`${102/WORLD*100}%`}} onClick={onTeamJournal} aria-label="팀장실 팀 업무일지 열기" title="팀 업무 지시·보고서 보관함">
             <svg viewBox="0 0 65 102" aria-hidden="true" shapeRendering="crispEdges"><rect x="4" y="4" width="61" height="98" fill="#33483d44"/><rect width="61" height="98" fill="#74857b"/><path d="M4 4h53v88H4Z" fill="#b6c0ab"/><path d="M6 7h49v24H6ZM6 35h49v24H6ZM6 63h49v29H6Z" fill="#929f8b" stroke="#d7ddc7" strokeWidth="2"/><path d="M25 15h12M25 43h12M25 71h12" stroke="#e9e9d5" strokeWidth="3"/></svg><span>팀 업무<br/>일지</span>
           </button>}

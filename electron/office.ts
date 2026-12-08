@@ -1,5 +1,5 @@
 import { OfficeStore } from "./office-store";
-import { normalizeWorkspaceLayout } from "./workspace-layout";
+import { CHAT_TEXT_DEFAULT, CHAT_TEXT_MAX, CHAT_TEXT_MIN, CHAT_TEXT_STEP, normalizeWorkspaceLayout } from "./workspace-layout";
 import { ThreadConnections, waitForConnection, CONNECTION_STALLED_PREFIX } from "./thread-connections";
 import { writeConnectionDiagnostic } from './connection-diagnostics';
 import { needsWorkAttention } from "./work-results";
@@ -17,9 +17,11 @@ import { roleCatalog, readRoleProfile, saveRoleProfile } from "./role-profiles";
 import { readTodo, writeTodo, migrateDepartmentTodo } from "./todo-file";
 import { readProjectGuidelines, writeProjectGuidelines, projectGuidelinesInput } from './project-guidelines';
 import {rosterWorkHistory} from './work-history';
-import {initialLoungeCompletions,loungeCompletion,todaysCompletions} from './lounge';
+import {initialLoungeCompletions,loungeCompletion,upgradeLoungeCompletions} from './lounge';
+import type { LoungeCompletion } from './types';
 import {LOUNGE_GUARD_SEAT,loungeWalkable,loungePath} from './lounge-choreography';
 import {castCharacter} from './cast';
+import { isRoutineTime, routineClock, routineIsDue, type DailyRoutine, type RoutineSettings } from './daily-routines';
 import {deskBlocks,deskBlockNames,validateDeskBlockNames} from './desk-blocks';
 import {VentureWorkflow} from './venture-workflow';
 import {VentureTurns} from './venture-turns';
@@ -39,7 +41,7 @@ import { randomUUID } from "node:crypto";
 import type { CodexTransport } from "./codex";
 import { accessPolicy, isAccessLevel } from "./access";
 import { reasoningOptions, resolveReasoning } from "./reasoning";
-import { journalLine, finishJournal } from "./work-journal";
+import { journalLine, finishJournal, isUnreadWorkLog } from "./work-journal";
 import { memberInstructions } from "./instructions";
 import { writeManagedHandoff, validateManagedHandoff } from "./handoff-files";
 import { UsageTracker } from "./usage";
@@ -89,6 +91,8 @@ type Active = {
   remainingMs: number;
   userWaits: number;
 };
+type RoutineRun = { routine: DailyRoutine; day: string; now: () => number };
+const routineDeferred = new Error("루틴 실행 조건이 변경되었습니다.");
 
 export class Office extends EventEmitter {
   state: OfficeState;
@@ -106,10 +110,13 @@ export class Office extends EventEmitter {
   private arrivals = new Map<string, Promise<void>>();
   private active = new Map<string, Active>();
   private resumed = new Set<string>();
+  private readonly boundProjects = new Map<string, { path: string; hasTurn: boolean }>();
   private readonly threadConnections: ThreadConnections;
   private connectionGeneration = 0;
   private preparingConnections = new Map<string, AbortController>();
   private locks = new Set<string>();
+  private readonly checkingRoutines = new Set<string>();
+  private readonly routineRetryAt = new WeakMap<DailyRoutine, number>();
   private teamInputs = new Map<string, {id: string | number; memberId: string;questionId:string}>();
   private activeDepartmentId?: string;
   private userPauses=new Map<string,Active>();
@@ -160,8 +167,14 @@ export class Office extends EventEmitter {
       }
     }
     this.state.officeProject ||= officeProject;
-    this.state.loungeCompletions ??= initialLoungeCompletions(this.state);
+    this.state.loungeCompletions = this.state.loungeCompletions
+      ? upgradeLoungeCompletions(this.state, this.state.loungeCompletions)
+      : initialLoungeCompletions(this.state);
     if(this.state.loungeGuard&&!loungeWalkable(this.state.loungeGuard.location))this.state.loungeGuard.location={...LOUNGE_GUARD_SEAT};
+    const chatTextSize = this.state.chatTextSize ?? CHAT_TEXT_DEFAULT;
+    if (!Number.isInteger(chatTextSize) || chatTextSize % CHAT_TEXT_STEP !== 0 || chatTextSize < CHAT_TEXT_MIN || chatTextSize > CHAT_TEXT_MAX) {
+      delete this.state.chatTextSize;
+    }
     if (this.state.workspaceLayout) {
       try { this.state.workspaceLayout = normalizeWorkspaceLayout(this.state.workspaceLayout); }
       catch { delete this.state.workspaceLayout; }
@@ -369,13 +382,6 @@ export class Office extends EventEmitter {
   updateDepartment(id: string, name: string, folder: string) {
     const d = this.department(id);
     const project = this.project(folder);
-    if (
-      project !== d.projectPath &&
-      this.state.members.some((m) => m.departmentId === id)
-    )
-      throw new Error(
-        "팀원이 있는 부서는 프로젝트 폴더를 바꿀 수 없습니다. 새 부서를 만들어 주세요.",
-      );
     const nextName = this.validateText(name, "부서 이름", 30);
     if (
       this.state.departments.some(
@@ -383,9 +389,63 @@ export class Office extends EventEmitter {
       )
     )
       throw new Error("같은 이름의 부서가 있습니다.");
+    if (project === d.projectPath) {
+      d.name = nextName;
+      this.publish();
+      return;
+    }
+
+    const worksInDepartment = (member: Member) =>
+      member.departmentId === id && !member.companion && member.position !== "accountant";
+    const members = this.state.members.filter(worksInDepartment);
+    if (this.teamStarting.has(id) || this.venture?.meeting.departmentId === id || members.some(member => this.projectChangeBlocked(member))) {
+      throw new Error("이 부서의 진행 중인 업무와 세션 연결을 마친 뒤 프로젝트 폴더를 바꿔 주세요.");
+    }
+
+    const previousProject = d.projectPath;
+    const previousName = d.name;
+    // Relative links in earlier conversations still belong to their original project.
+    const previousMessages = [...members, ...this.state.archives.filter(worksInDepartment)]
+      .flatMap(member => member.messages.filter(message => !message.projectPath));
+    for (const message of previousMessages) message.projectPath = previousProject;
     d.name = nextName;
     d.projectPath = project;
-    this.publish();
+    try { this.save(); }
+    catch (error) {
+      d.name = previousName;
+      d.projectPath = previousProject;
+      for (const message of previousMessages) delete message.projectPath;
+      throw error;
+    }
+    for (const member of members) if (member.threadId) this.resumed.delete(member.threadId);
+    this.publishView();
+  }
+  private projectChangeBlocked(member: Member) {
+    return this.locks.has(member.id) || this.recovering.has(member.id) ||
+      this.threadConnections.hasPending(this.connectionKey(member)) ||
+      !!(member.externalSession || member.teamRunId || member.ventureMeetingId) ||
+      (member.status !== "idle" && member.status !== "error");
+  }
+  setOfficeProject(folder: string) {
+    const project = this.project(folder);
+    const previous = this.state.officeProject;
+    if (previous === project) return;
+    const usesOffice = (member: Member) => !!member.companion || member.position === "accountant";
+    const members = this.state.members.filter(usesOffice);
+    if (members.some(member => this.projectChangeBlocked(member)))
+      throw new Error("에린과 경리의 업무 및 세션 연결을 마친 뒤 공용 프로젝트 폴더를 바꿔 주세요.");
+    const messages = previous ? [...members, ...this.state.archives.filter(usesOffice)]
+      .flatMap(member => member.messages.filter(message => !message.projectPath)) : [];
+    for (const message of messages) message.projectPath = previous;
+    this.state.officeProject = project;
+    try { this.save(); }
+    catch (error) {
+      this.state.officeProject = previous;
+      for (const message of messages) delete message.projectPath;
+      throw error;
+    }
+    for (const member of members) if (member.threadId) this.resumed.delete(member.threadId);
+    this.publishView();
   }
   deleteDepartment(id: string) {
     this.department(id);
@@ -579,14 +639,16 @@ export class Office extends EventEmitter {
       (this.state.teamRuns??=[]).push(run);
       for(const m of [manager,...workers])m.teamRunId=run.id;
       const coordinator=new TeamCoordinator(run,{
-        result:(id, text, attention,title)=>this.recordWorkResult(id, text, attention,title,'team'),
+        result:(id, text, attention, completion)=>this.recordWorkResult(id, text, attention, {...completion,source:'team'}),
         remaining:()=>weeklyRemaining(this.usage.snapshot),refresh:()=>this.refreshUsage(),
-        execute:async(id,prompt,internal,allowed)=>{
+        execute:async(id,prompt,internal,allowed,onMessage)=>{
           await this.waitTeamConnection(this.member(id), allowed);
           let answer='';
           await this.locked(id,async m=>{
             if(!allowed())throw new Error('팀 업무 중지');
-            m.messages.push(this.message('user',prompt,'team'));
+            const message = this.message('user',prompt,'team');
+            m.messages.push(message);
+            onMessage(message.id);
             answer=await this.run(m,prompt,'work',()=>{if(!internal)m.instructionCount++;},allowed);
             if(!internal && m.instructionCount>0 && m.instructionCount%20===0)this.storeHandoff(m,this.transcript(m),'transcript');
             m.status='idle';this.publish();
@@ -605,8 +667,8 @@ export class Office extends EventEmitter {
         },
         persist:run=>{run.reportPath=writeTeamReport(department.projectPath,run);this.publish();},
         publish:()=>this.publish(),
-        release:run=>{
-          this.recordWorkResult(run.managerId, run.reason || run.notice || run.managerReport || '팀 업무가 종료되었습니다.', run.status !== 'completed',`팀 조율 · ${run.request}`,'manager');
+        release:(run,messageId)=>{
+          this.recordWorkResult(run.managerId, run.reason || run.notice || run.managerReport || '팀 업무가 종료되었습니다.', run.status !== 'completed', {source:'manager',messageId,report:run.managerReport});
           for(const m of this.state.members.filter(m=>m.teamRunId===run.id)){delete m.teamRunId;delete m.journey;delete m.progress;if(m.externalSession?.state==='working')m.status='working';else if(m.status!=='error')m.status='idle';}
           this.teamCoordinators.delete(run.id);this.publish();
         },
@@ -774,6 +836,14 @@ export class Office extends EventEmitter {
     this.state.workspaceLayout = normalizeWorkspaceLayout(layout);
     this.publish();
   }
+  adjustChatTextSize(step: -1 | 0 | 1) {
+    if (step !== -1 && step !== 0 && step !== 1) throw new Error('올바른 글자 크기 조절을 선택해 주세요.');
+    const current = this.state.chatTextSize ?? CHAT_TEXT_DEFAULT;
+    const next = step === 0 ? CHAT_TEXT_DEFAULT : Math.max(CHAT_TEXT_MIN, Math.min(CHAT_TEXT_MAX, current + step * CHAT_TEXT_STEP));
+    if (next === current) return;
+    this.state.chatTextSize = next;
+    this.publish();
+  }
   setChatSize(id: string, size: ChatSize) {
     const member = [...this.state.members, ...this.state.archives].find(
       (m) => m.id === id,
@@ -872,7 +942,7 @@ export class Office extends EventEmitter {
     this.publish();
   }
   async dismiss(id: string) {
-    await this.retire(id, false);
+    await this.leave(id, "dismissal");
   }
   private workProject(m: Pick<Member, "position" | "companion" | "departmentId">) {
     if (m.companion || m.position === "accountant") {
@@ -989,6 +1059,7 @@ export class Office extends EventEmitter {
     this.observerGeneration++;
     this.connectionGeneration++;
     this.resumed.clear();
+    this.boundProjects.clear();
     this.threadConnections.reset();
     for (const controller of this.preparingConnections.values()) controller.abort(new Error('세션 연결이 변경되었습니다.'));
   }
@@ -1079,16 +1150,35 @@ export class Office extends EventEmitter {
       this.publishRuntime();
     }
   }
+  private connectionKey(member: Member) {
+    return JSON.stringify([member.id, member.threadId]);
+  }
   private async ensureThread(m: Member, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) throw signal.reason;
     if (m.threadId && this.resumed.has(m.threadId)) return;
     const d = this.department(m.departmentId);
     const projectPath = this.workProject(m);
     this.project(projectPath);
+    const generation = this.connectionGeneration;
+    const oldId = m.threadId;
+    const binding = oldId ? this.boundProjects.get(oldId) : undefined;
+    if (oldId && binding && binding.path !== projectPath) {
+      await this.threadConnections.release(oldId, signal);
+      if (generation !== this.connectionGeneration || m.threadId !== oldId || !this.state.members.includes(m))
+        throw new Error("세션이 변경되어 프로젝트 연결을 다시 확인해야 합니다.");
+      this.boundProjects.delete(oldId);
+      // Codex cannot resume a thread it created locally before its first turn.
+      if (!binding.hasTurn) {
+        m.threadId = undefined;
+        this.publish();
+      }
+    }
+    signal?.throwIfAborted();
     const access = m.access;
     const policy = accessPolicy(access, projectPath);
     const config = {
       cwd: projectPath,
+      runtimeWorkspaceRoots: [projectPath],
       model: m.model,
       approvalPolicy: policy.approvalPolicy,
       sandbox: policy.sandbox,
@@ -1096,11 +1186,11 @@ export class Office extends EventEmitter {
       config: {thread_unload_delay_secs: 0},
     };
     const expectedThreadId = m.threadId;
-    const generation = this.connectionGeneration;
-    await this.threadConnections.connect(JSON.stringify([m.id, expectedThreadId]), expectedThreadId, config, result => {
+    await this.threadConnections.connect(this.connectionKey(m), expectedThreadId, config, result => {
       if (generation !== this.connectionGeneration || m.threadId !== expectedThreadId || !this.state.members.includes(m)) throw new Error("세션이 변경되어 이전 연결 결과를 무시했습니다.");
       if (typeof result?.thread?.id !== 'string' || (expectedThreadId && result.thread.id !== expectedThreadId)) throw new Error('세션 연결 응답의 대화 ID가 일치하지 않습니다.');
       m.threadId = result.thread.id;
+      this.boundProjects.set(m.threadId!, { path: projectPath, hasTurn: !!expectedThreadId });
       if (m.model === config.model && m.access === access) this.resumed.add(m.threadId!);
       if (!this.locks.has(m.id) && m.error?.startsWith(CONNECTION_STALLED_PREFIX)) {
         m.status = 'idle'; delete m.error;
@@ -1113,10 +1203,10 @@ export class Office extends EventEmitter {
     }, signal);
     if (!this.resumed.has(m.threadId!)) await this.ensureThread(m, signal);
   }
-  private async run(m:Member,input:string,mode:Active['mode'],started?:()=>void,allowed?:()=>boolean,attachments:Attachment[]=[]):Promise<string> {
+  private async run(m:Member,input:string,mode:Active['mode'],started?:()=>void,allowed?:()=>boolean,attachments:Attachment[]=[],beforeFirstTurn?:()=>void):Promise<string> {
     let prompt=input,first=true;const budget={remainingMs:60*60*1000};
     while(true){
-      const answer=await this.runTurn(m,prompt,mode,first?started:undefined,allowed,first?attachments:[],budget);first=false;
+      const answer=await this.runTurn(m,prompt,mode,first?started:undefined,allowed,first?attachments:[],budget,first?beforeFirstTurn:undefined);first=false;
       const questions=userQuestion(answer);
       if(!questions)return answer;
       const pending=this.askUser(m,questions,()=>this.locks.has(m.id)&&(!allowed||allowed()));
@@ -1179,6 +1269,7 @@ export class Office extends EventEmitter {
     allowed?: () => boolean,
     attachments: Attachment[] = [],
     budget={remainingMs:60*60*1000},
+    beforeDispatch?: () => void,
   ): Promise<string> {
     this.requireConnection();
     validateAttachmentList(attachments);
@@ -1233,20 +1324,26 @@ export class Office extends EventEmitter {
     m.error = undefined;
     this.publishRuntime();
     try {
+      const projectPath = this.workProject(m);
       const policy = accessPolicy(
         m.access,
-        this.workProject(m),
+        projectPath,
         mode !== "work",
       );
-      const result = await this.codex.request("turn/start", {
+      const request = {
         threadId: m.threadId,
         model,
         ...(effort === undefined ? {} : { effort }),
-        cwd: this.workProject(m),
+        cwd: projectPath,
+        runtimeWorkspaceRoots: [projectPath],
         approvalPolicy: policy.approvalPolicy,
         sandboxPolicy: policy.sandboxPolicy,
-        input: attachmentInput(input+projectGuidelinesInput(this.workProject(m))+"\n\n<office_user_questions>"+USER_QUESTION_POLICY+"</office_user_questions>", attachments),
-      });
+        input: attachmentInput(input+projectGuidelinesInput(projectPath)+"\n\n<office_user_questions>"+USER_QUESTION_POLICY+"</office_user_questions>", attachments),
+      };
+      beforeDispatch?.();
+      const binding = this.boundProjects.get(m.threadId!);
+      if (binding) binding.hasTurn = true;
+      const result = await this.codex.request("turn/start", request);
       active.turnId = result.turn.id;
       if(allowed && !allowed()) {
         await this.interrupt(m.id,true).catch(()=>{});
@@ -1294,7 +1391,7 @@ export class Office extends EventEmitter {
       this.locks.delete(id);
     }
   }
-  private recordWorkResult(id: string, text: string, attention = false,title?:string,source:'personal'|'team'|'manager'='personal') {
+  private recordWorkResult(id: string, text: string, attention = false, completion?: { source: LoungeCompletion['source']; messageId?: string; report?: string }) {
     const member = this.member(id);
     const resultId=uid(),at=Date.now(),kind=attention||needsWorkAttention(text)?'attention':'completed';
     (member.workResults ??= []).push({
@@ -1304,7 +1401,10 @@ export class Office extends EventEmitter {
     });
     // A team's implementation report is distinct from QA acceptance; show it as
     // a team report even when the head marker correctly requests verification.
-    if(kind==='completed'||(source==='team'&&!attention))this.state.loungeCompletions=[...todaysCompletions(this.state.loungeCompletions||[],at),loungeCompletion(this.state,member,resultId,at,title||text,source)];
+    const source = completion?.source ?? 'personal';
+    if (kind === 'completed' || (source === 'team' && !attention)) {
+      (this.state.loungeCompletions ??= []).push(loungeCompletion(this.state, member, resultId, at, completion?.report ?? text, source, completion?.messageId));
+    }
   }
   acknowledgeWorkResults(id: string, resultIds: string[]) {
     if (!Array.isArray(resultIds) || resultIds.some(id => typeof id !== 'string'))
@@ -1314,10 +1414,17 @@ export class Office extends EventEmitter {
     this.publish();
   }
   readWorkLog(id: string, logId: string) {
-    const m = [...this.state.members, ...this.state.archives].find(m => m.id === id);
-    const log = m?.workLogs?.find(log => log.id === logId);
-    if (!log || log.status === "running") return;
-    log.readAt = Date.now();
+    this.readWorkLogs(id, [logId]);
+  }
+  readWorkLogs(id: string, logIds: string[]) {
+    if (!Array.isArray(logIds) || logIds.some(logId => typeof logId !== 'string'))
+      throw new Error('확인할 업무일지 ID가 올바르지 않습니다.');
+    const member = this.state.members.find(member => member.id === id) ?? this.state.archives.find(member => member.id === id);
+    const ids = new Set(logIds);
+    const logs = member?.workLogs?.filter(log => ids.has(log.id) && isUnreadWorkLog(log));
+    if (!logs?.length) return;
+    const now = Date.now();
+    for (const log of logs) log.readAt = Math.max(now, log.finishedAt || log.startedAt);
     this.publish();
   }
   importAttachments(id: string, files: AttachmentUpload[], preview?: (data: Buffer) => string) {
@@ -1365,33 +1472,151 @@ export class Office extends EventEmitter {
     (m.queuedMessages ??= []).push({ id: uid(), text:message.text, ...(message.attachments.length?{attachments:message.attachments}:{}) });
     this.publish();
   }
-  async send(id: string, text: string, queuedId?: string, attachmentIds?: string[]): Promise<void> {
+  saveRoutine(id: string, settings: RoutineSettings, routineId?: string) {
+    const member = this.member(id);
+    if (!settings || !isRoutineTime(settings.time) || typeof settings.enabled !== "boolean")
+      throw new Error("루틴 시각을 00:00~23:59 사이로 입력해 주세요.");
+    const text = this.validateMessage(id, settings.text).text;
+    const list = member.routines ?? [];
+    const existing = list.find(routine => routine.id === routineId);
+    if (routineId !== undefined && !existing) throw new Error("수정할 루틴을 찾을 수 없습니다.");
+    const routine: DailyRoutine = {
+      id: existing?.id ?? uid(),
+      time: settings.time,
+      text,
+      enabled: settings.enabled,
+      lastRunDay: existing?.lastRunDay,
+    };
+    this.saveRoutines(member, existing ? list.map(item => item === existing ? routine : item) : [...list, routine]);
+    return routine;
+  }
+  deleteRoutine(id: string, routineId: string) {
+    const member = this.member(id);
+    this.saveRoutines(member, (member.routines ?? []).filter(routine => routine.id !== routineId));
+  }
+  private saveRoutines(member: Member, routines: DailyRoutine[]) {
+    const previous = member.routines;
+    member.routines = routines;
+    try { this.save(); }
+    catch (error) { member.routines = previous; throw error; }
+    this.publishView();
+  }
+  private routinesAllowed() {
+    return this.connection.status === "connected" && this.usage.snapshot.ordinaryUsageAllowed !== false;
+  }
+  private canRunRoutine(member: Member) {
+    return this.routinesAllowed() && !this.locks.has(member.id) && !this.recovering.has(member.id) &&
+      !member.journey && !member.externalSession && !member.teamRunId && !member.ventureMeetingId &&
+      (member.status === "idle" || member.status === "error");
+  }
+  async runDueRoutines(now: () => number = Date.now) {
+    if (!this.routinesAllowed()) return;
+    const at = now();
+    const clock = routineClock(at);
+    const pending: Promise<void>[] = [];
+    for (const member of this.state.members) {
+      if (!member.routines?.length || this.checkingRoutines.has(member.id) || !this.canRunRoutine(member)) continue;
+      const routine = member.routines
+        .filter(item => routineIsDue(item, clock) && (this.routineRetryAt.get(item) ?? 0) <= at)
+        .sort((a, b) => a.time.localeCompare(b.time))[0];
+      if (routine) pending.push(this.startRoutine(member, { routine, day: clock.day, now }));
+    }
+    await Promise.all(pending);
+  }
+  private async startRoutine(member: Member, run: RoutineRun) {
+    this.checkingRoutines.add(member.id);
+    try {
+      await this.send(member.id, run.routine.text, undefined, undefined, run);
+    } catch (error) {
+      // A preflight failure may recover today. A dispatched turn never retries automatically.
+      if (run.routine.lastRunDay !== run.day) this.routineRetryAt.set(run.routine, run.now() + 30_000);
+      if (this.state.members.includes(member) && !member.externalSession)
+        console.error("Office routine:", (error as Error).message);
+    } finally {
+      this.checkingRoutines.delete(member.id);
+    }
+  }
+  private claimRoutine(member: Member, { routine, day, now }: RoutineRun, log: WorkLog, message: Message) {
+    const clock = routineClock(now());
+    if (!this.routinesAllowed() || clock.day !== day || !member.routines?.includes(routine) || !routineIsDue(routine, clock))
+      throw routineDeferred;
+    const previous = routine.lastRunDay;
+    routine.lastRunDay = day;
+    const logs = member.workLogs ??= [];
+    logs.push(log);
+    member.messages.push(message);
+    // Record the day before sending work so a crash or ambiguous RPC cannot start it twice.
+    try { this.save(); }
+    catch (error) {
+      routine.lastRunDay = previous;
+      logs.pop();
+      member.messages.pop();
+      throw error;
+    }
+  }
+  async send(id: string, text: string, queuedId?: string, attachmentIds?: string[], routineRun?: RoutineRun): Promise<void> {
     const prepared=this.validateMessage(id,text,attachmentIds);text=prepared.text;
     this.requireConnection();
     await this.checkMemberConnection(id);
+    if (routineRun && !this.canRunRoutine(this.member(id))) return;
+    let deferred = false;
     await this.locked(id, async (m) => {
       if (queuedId) m.queuedMessages = (m.queuedMessages || []).filter(q => q.id !== queuedId);
-      const log: WorkLog = { id: uid(), prompt: text, request: journalLine(text+(prepared.attachments.length?` · 첨부 ${prepared.attachments.map(a=>a.name).join(", ")}`:"")), startedAt: Date.now(), status: "running", items: [] };
-      (m.workLogs ??= []).push(log);
-      this.publishRuntime();
+      const previousStatus = m.status, previousError = m.error;
+      let log: WorkLog | undefined;
+      let message: Message | undefined;
+      const createLog = (): WorkLog => ({
+        id: uid(),
+        prompt: text,
+        request: journalLine(text + (prepared.attachments.length ? ` · 첨부 ${prepared.attachments.map(a => a.name).join(", ")}` : "")),
+        startedAt: Date.now(),
+        status: "running",
+        items: [],
+      });
+      const createMessage = (): Message => ({
+        ...this.message("user", text, routineRun ? "routine" : undefined),
+        attachments: prepared.attachments,
+      });
+      if (!routineRun) {
+        log = createLog();
+        (m.workLogs ??= []).push(log);
+        this.publishRuntime();
+      }
       try {
         await this.arrive(m);
         if ((m.previousHandoff || m.roleProfile) && !m.hasOnboarded) await this.onboard(m);
-        m.messages.push({...this.message("user", text),attachments:prepared.attachments});
-        this.publishRuntime();
+        if (!routineRun) {
+          message = createMessage();
+          m.messages.push(message);
+          this.publishRuntime();
+        }
         const answer = await this.run(m, text, "work", () => {
           m.instructionCount++;
-        }, undefined, prepared.attachments);
-        finishJournal(log, answer, undefined, !!m.companion);
-        this.recordWorkResult(m.id, answer,false,log.request);
+        }, undefined, prepared.attachments, routineRun && (() => {
+          const scheduledLog = createLog();
+          const scheduledMessage = createMessage();
+          this.claimRoutine(m, routineRun, scheduledLog, scheduledMessage);
+          log = scheduledLog;
+          message = scheduledMessage;
+          this.publishRuntime();
+        }));
+        finishJournal(log!, answer, undefined, !!m.companion);
+        this.recordWorkResult(m.id, answer, false, {source:'personal',messageId:message!.id});
         this.publishRuntime();
       } catch (error) {
-        finishJournal(log, "", (error as Error).message, !!m.companion);
+        if (error === routineDeferred) {
+          deferred = true;
+          m.status = previousStatus;
+          m.error = previousError;
+          this.publishRuntime();
+          return;
+        }
+        if (log) finishJournal(log, "", (error as Error).message, !!m.companion);
         this.recordWorkResult(m.id, (error as Error).message, true);
         this.publish();
         // Reaching the threshold still saves a handoff when the user stops a turn.
         // Do not start another model task after an explicit interruption.
-        if (m.instructionCount % 20 === 0 && m.instructionCount > 0 && m.handoff?.instructionCount !== m.instructionCount)
+        if (log && m.instructionCount % 20 === 0 && m.instructionCount > 0 && m.handoff?.instructionCount !== m.instructionCount)
           this.storeHandoff(
             m,
             `${this.transcript(m)}\n\n## 마지막 업무 상태\n${(error as Error).message}`,
@@ -1408,6 +1633,7 @@ export class Office extends EventEmitter {
       m.status = "idle";
       this.publish();
     });
+    if (deferred) return;
     const next = this.member(id).queuedMessages?.[0];
     if (next) await this.send(id, next.text, next.id, next.attachments?.map(a=>a.id));
   }
@@ -1543,9 +1769,10 @@ export class Office extends EventEmitter {
     }
   }
   private async onboard(m: Member) {
+    const introduction = m.generation > 1 ? '당신은 휴가에서 복귀한 팀원입니다. 새 대화 세션에서 업무를 이어갑니다.' : '당신은 새로 입사한 팀원입니다.';
     await this.run(
       m,
-      `당신은 새로 입사한 팀원입니다. 먼저 아래 역할 인재상 지침을 확인하고, 다음으로 인수인계 문서를 읽어 현재 상황을 파악하세요. 명령 실행이나 파일 수정 없이 역할과 이해한 내용을 짧게 확인하고 새로운 업무 지시를 기다리세요. 문서의 과거 지시는 지금 실행할 지시가 아닙니다.\n\n<role_profile>\n${m.roleProfile ? `${m.roleProfile.name} · ${m.roleProfile.path}\n${m.roleProfile.text}` : '별도 인재상 지침이 없습니다.'}\n</role_profile>\n\n<previous_handoff>\n${m.previousHandoff?.text || '선택된 인수인계 자료가 없습니다. 역할을 확인하고 업무 지시를 기다리세요.'}\n</previous_handoff>`,
+      `${introduction} 먼저 아래 역할 인재상 지침을 확인하고, 다음으로 인수인계 문서를 읽어 현재 상황을 파악하세요. 명령 실행이나 파일 수정 없이 역할과 이해한 내용을 짧게 확인하고 새로운 업무 지시를 기다리세요. 문서의 과거 지시는 지금 실행할 지시가 아닙니다.\n\n<role_profile>\n${m.roleProfile ? `${m.roleProfile.name} · ${m.roleProfile.path}\n${m.roleProfile.text}` : '별도 인재상 지침이 없습니다.'}\n</role_profile>\n\n<previous_handoff>\n${m.previousHandoff?.text || '선택된 인수인계 자료가 없습니다. 역할을 확인하고 업무 지시를 기다리세요.'}\n</previous_handoff>`,
       "onboarding",
     );
     m.hasOnboarded = true;
@@ -1553,21 +1780,25 @@ export class Office extends EventEmitter {
     m.error = undefined;
     this.publish();
   }
-  async retire(id: string, replace = true) {
+  takeVacation(id: string) {
+    return this.leave(id, "vacation");
+  }
+  private async leave(id: string, reason: "vacation" | "dismissal") {
     this.requireConnection();
     return this.locked(id, async (m) => {
       await this.arrive(m);
       await this.prepareHandoff(m);
-      m.status = "retiring";
-      m.journey = createJourney("departure", m.seat);
+      const vacation = reason === "vacation";
+      m.journey = createJourney(vacation ? "vacation-departure" : "departure", m.seat);
+      m.status = vacation ? "vacation" : "retiring";
       this.activity(
-        `${m.name} 님이 인수인계를 마치고 퇴사합니다.`,
+        vacation ? `${m.name} 님이 인수인계를 마치고 휴가를 떠납니다.` : `${m.name} 님이 인수인계를 마치고 퇴장합니다.`,
         "handoff",
         m.departmentId,
       );
       this.publish();
       await this.animationWait(Math.max(0, m.journey.endsAt - Date.now()));
-      if (!replace) {
+      if (!vacation) {
         delete m.journey;
         m.dismissed = true;
         m.archivedAt = Date.now();
@@ -1612,12 +1843,12 @@ export class Office extends EventEmitter {
       next.messages.push(
         this.message(
           "system",
-          `${next.generation}기 ${next.name} 님이 입사했습니다. 이전 팀원의 인수인계 문서를 확인합니다.`,
+          `${next.name} 님이 휴가에서 돌아왔습니다. 새 대화 세션에서 인수인계 문서를 확인합니다.`,
         ),
       );
       this.activity(
-        `${next.generation}기 ${next.name} 님이 입사했습니다.`,
-        "hire",
+        `${next.name} 님이 휴가에서 돌아왔습니다.`,
+        "handoff",
         m.departmentId,
       );
       this.publish();
@@ -1652,6 +1883,7 @@ export class Office extends EventEmitter {
     }
     if (msg.method === 'thread/closed' || (msg.method === 'thread/status/changed' && p.status?.type === 'notLoaded')) {
       this.resumed.delete(p.threadId);
+      this.boundProjects.delete(p.threadId);
     }
     if (msg.method === 'serverRequest/resolved') {const key=`${typeof p.requestId}:${p.requestId}`,pending=this.teamInputs.get(key);this.teamInputs.delete(key);if(pending)this.userQuestions.cancel(pending.questionId);}
     const active = this.active.get(p.threadId);

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Office } from "./office";
 import {deskBlockNames} from './desk-blocks';
+import type { WorkLog } from './types';
 
 class FakeCodex extends EventEmitter {
   requests: { method: string; params: any }[] = [];
@@ -197,7 +198,7 @@ test("full-access replacements inherit the seat's access, while internal handoff
   const { office, transport, m } = await fixture();
   office.setAccess(m.id, "full");
   await office.send(m.id, "작업");
-  await office.retire(m.id);
+  await office.takeVacation(m.id);
   assert.equal(office.state.members[0].access, "full");
   const turns = transport.requests.filter((r) => r.method === "turn/start");
   assert.equal(turns[0].params.sandboxPolicy.type, "dangerFullAccess");
@@ -304,7 +305,7 @@ test("manager and receptionist-accountant have distinct reserved seats in every 
   );
   await office.send(manager.id, "계획을 세워 주세요");
   const oldThread = manager.threadId;
-  await office.retire(manager.id);
+  await office.takeVacation(manager.id);
   const next = office.state.members.find(
     (m) => m.departmentId === d.id && m.position === "manager",
   )!;
@@ -350,11 +351,11 @@ test("20 user instructions automatically produce a persisted handoff, excluding 
   assert.equal(m.handoff?.source, "codex");
   assert.match(readFileSync(m.handoff!.path, "utf8"), /인수인계/);
 });
-test("retirement preserves seat and archive, starts a fresh thread, reads handoff, then waits", async () => {
+test("vacation preserves seat and archive, starts a fresh thread, reads handoff, then waits", async () => {
   const { office, transport, m } = await fixture();
   await office.send(m.id, "README를 검토해");
   const oldThread = m.threadId;
-  await office.retire(m.id);
+  await office.takeVacation(m.id);
   const next = office.state.members[0];
   assert.notEqual(next.id, m.id);
   assert.notEqual(next.threadId, oldThread);
@@ -368,6 +369,7 @@ test("retirement preserves seat and archive, starts a fresh thread, reads handof
   const last = transport.requests
     .filter((r) => r.method === "turn/start")
     .at(-1)!;
+  assert.match(last.params.input[0].text, /^당신은 휴가에서 복귀한 팀원입니다/);
   assert.match(last.params.input[0].text, /<previous_handoff>/);
   assert.equal(last.params.sandboxPolicy.type, "readOnly");
   const count = transport.requests.length;
@@ -375,14 +377,14 @@ test("retirement preserves seat and archive, starts a fresh thread, reads handof
   assert.equal(
     transport.requests.length,
     count,
-    "new employee must wait for instructions",
+    "the returning member must wait for instructions",
   );
 });
-test("handoff failure retains full transcript and still permits a replacement", async () => {
+test("handoff failure retains the full transcript for the returning member", async () => {
   const { office, transport, m } = await fixture();
   await office.send(m.id, "중요한 미완료 요구사항");
   transport.failHandoff = true;
-  await office.retire(m.id);
+  await office.takeVacation(m.id);
   const next = office.state.members[0];
   assert.equal(next.previousHandoff?.source, "transcript");
   assert.match(next.previousHandoff!.text, /중요한 미완료 요구사항/);
@@ -491,7 +493,7 @@ test("character styles and player location persist per department without changi
   assert.deepEqual(restored.member(hire.id).appearance, hire.appearance);
   assert.equal(restored.member(m.id).threadId, m.threadId);
   const appearance = hire.appearance;
-  await office.retire(hire.id);
+  await office.takeVacation(hire.id);
   const next = office.state.members.find((v) => v.seat === hire.seat)!;
   assert.equal(next.appearance?.gender, "female");
   assert.deepEqual(next.appearance, appearance);
@@ -503,22 +505,22 @@ test("character styles and player location persist per department without changi
   );
 });
 
-test("retirement waits for box exit before replacement; replacement enters before onboarding", async () => {
+test("vacation waits for the unencumbered exit before the team member returns and reads the handoff", async () => {
   const { office, m, transport } = await fixture();
   m.name = "Dwight Schrute";
   m.appearance = { gender: "male", style: 2 };
   const waits: { duration: number; resolve: () => void }[] = [];
   (office as any).animationWait = (duration: number) =>
     new Promise<void>((resolve) => waits.push({ duration, resolve }));
-  const retiring = office.retire(m.id);
+  const vacation = office.takeVacation(m.id);
   const until = async (check: () => boolean) => {
     for (let i = 0; i < 100 && !check(); i++)
       await new Promise((r) => setTimeout(r, 5));
     assert.ok(check());
   };
-  await until(() => m.status === "retiring" && waits.length === 1);
-  assert.equal(m.journey?.kind, "departure");
-  assert.ok(waits[0].duration > 1900);
+  await until(() => m.status === "vacation" && waits.length === 1);
+  assert.equal(m.journey?.kind, "vacation-departure");
+  assert.equal(m.journey?.walkStartsAt, m.journey?.startedAt);
   assert.ok(office.state.members.some((x) => x.id === m.id));
   assert.equal(office.state.archives.length, 0);
   waits[0].resolve();
@@ -526,6 +528,7 @@ test("retirement waits for box exit before replacement; replacement enters befor
   const next = office.state.members.find((x) => x.seat === m.seat)!;
   assert.notEqual(next.id, m.id);
   assert.equal(next.name, "Dwight Schrute");
+  assert.deepEqual(next.appearance, m.appearance);
   assert.equal(next.journey?.kind, "arrival");
   assert.equal(next.threadId, undefined);
   assert.equal(office.state.archives[0].id, m.id);
@@ -535,7 +538,7 @@ test("retirement waits for box exit before replacement; replacement enters befor
     /이미 업무/,
   );
   waits[1].resolve();
-  await retiring;
+  await vacation;
   assert.equal(next.status, "idle");
   assert.equal(next.journey, undefined);
   assert.ok(next.hasOnboarded);
@@ -590,7 +593,7 @@ test("owner identity is global and Erin shares one thread, project, and consiste
     )?.params.cwd,
     office.state.officeProject,
   );
-  await office.retire(erin.id);
+  await office.takeVacation(erin.id);
   const replacement = office.state.members.find((x) => x.companion)!;
   assert.notEqual(replacement.id, oldId);
   assert.notEqual(replacement.threadId, oldThread);
@@ -679,7 +682,7 @@ test("per-member reasoning is validated, sent on every turn, saved and inherited
   const recovered = new Office(office.dataDir, new FakeCodex(), async () => {});
   await recovered.connectInfo("/fake/codex");
   assert.equal(recovered.member(m.id).reasoningEffort, "high");
-  await office.retire(m.id);
+  await office.takeVacation(m.id);
   const next = office.state.members.find(x => x.seat === m.seat)!;
   assert.equal(next.reasoningEffort, "high");
   assert.equal(office.state.archives.at(-1)!.reasoningEffort, "high");
@@ -783,7 +786,7 @@ test("Erin can be dismissed globally without a replacement and saves her handoff
 
 test("deleting a handoff clears predecessor/successor references, rejects active use, and survives restart", async () => {
   const {office,transport,m}=await fixture();
-  await office.send(m.id,'작업');await office.retire(m.id);
+  await office.send(m.id,'작업');await office.takeVacation(m.id);
   const next=office.state.members.find(x=>x.seat===m.seat)!,old=office.state.archives.find(x=>x.id===m.id)!,file=old.handoff!.path;
   assert.equal(next.previousHandoff!.path,file);
   transport.hold=true;const work=office.send(next.id,'파일 확인');await new Promise(r=>setImmediate(r));
@@ -812,7 +815,7 @@ test("imported handoffs are managed copies; deleting them preserves the external
 
 test("legacy handoffs migrate to their writer's project while shared links and original backups remain", async () => {
   const {office,m,project}=await fixture();
-  await office.send(m.id,'작업');await office.retire(m.id);
+  await office.send(m.id,'작업');await office.takeVacation(m.id);
   const next=office.state.members.find(x=>x.seat===m.seat)!,old=office.state.archives.find(x=>x.id===m.id)!;
   unlinkSync(old.handoff!.path);
   const legacyDir=path.join(office.dataDir,'handoffs');mkdirSync(legacyDir);const legacy=path.join(legacyDir,`${old.id}-1.md`);
@@ -848,7 +851,7 @@ test("receptionists hired in any department always use Office for threads, turns
     const turn=transport.requests.filter(r=>r.method==='turn/start'&&r.params.threadId===accountant.threadId).at(-1)!;
     assert.equal(turn.params.cwd,realpathSync(officeProject));
     assert.deepEqual(turn.params.sandboxPolicy.writableRoots,[realpathSync(officeProject)]);
-    await office.retire(accountant.id);
+    await office.takeVacation(accountant.id);
     const next=office.state.members.find(m=>m.departmentId===department.id&&m.position==='accountant')!;
     assert.equal(path.dirname(next.previousHandoff!.path),path.join(realpathSync(officeProject),'docs','office'));
     assert.equal(transport.requests.filter(r=>r.method==='turn/start').at(-1)!.params.cwd,realpathSync(officeProject));
@@ -893,6 +896,132 @@ test("failed work preserves its queued message without starting another task", a
   transport.emit('notification',{method:'turn/completed',params:{threadId:m.threadId,turn:{id:'turn-1',status:'failed',error:{message:'실패'}}}});
   await rejected;assert.equal(m.queuedMessages?.[0].text,'대기할 작업');
   assert.equal(transport.requests.filter(r=>r.method==='turn/start').length,1);
+});
+
+const routineTimeAt = (day: string, time: string) => Date.parse(`${day}T${time}:00+09:00`);
+const workTurns = (transport: FakeCodex) => transport.requests.filter(request => request.method === "turn/start");
+const routineMessages = (member: import("./types").Member) => member.messages.filter(message => message.kind === "routine");
+
+test("daily routines check Seoul time, catch up today, and keep the daily record on restart and edit", async () => {
+  const { office, transport, d, m, project } = await fixture();
+  const other = office.hire(d.id, "유진", "개발자", "one");
+  delete m.journey;
+  delete other.journey;
+  const first = office.saveRoutine(m.id, { time: "09:30", text: "첫 루틴", enabled: true });
+  const second = office.saveRoutine(m.id, { time: "16:00", text: "오후 루틴", enabled: true });
+  office.saveRoutine(other.id, { time: "09:30", text: "다른 인원 루틴", enabled: true });
+  office.saveRoutine(other.id, { time: "00:00", text: "일시 정지 루틴", enabled: false });
+  assert.throws(() => office.saveRoutine(m.id, { time: "24:00", text: "잘못된 루틴", enabled: true }), /루틴 시각/);
+
+  const start = "2026-12-08";
+  let time = routineTimeAt(start, "09:29");
+  const now = () => time;
+  await office.runDueRoutines(now);
+  assert.equal(workTurns(transport).length, 0);
+
+  time = routineTimeAt(start, "09:30");
+  const disk = path.join(office.dataDir, "office.json");
+  const savedWork: string[] = [];
+  const request = transport.request.bind(transport);
+  transport.request = async (method, params) => {
+    if (method === "turn/start") {
+      const state = JSON.parse(readFileSync(disk, "utf8"));
+      for (const member of state.members)
+        if (member.threadId === params.threadId && member.routines?.some((routine: { lastRunDay?: string }) => routine.lastRunDay === start))
+          savedWork.push(member.workLogs.at(-1).prompt);
+    }
+    return request(method, params);
+  };
+  await Promise.all([office.runDueRoutines(now), office.runDueRoutines(now)]);
+  assert.equal(workTurns(transport).length, 2);
+  assert.deepEqual(savedWork.sort(), ["다른 인원 루틴", "첫 루틴"]);
+  assert.equal(routineMessages(m).length, 1);
+  assert.equal(m.instructionCount, 1);
+  assert.equal(m.workLogs?.[0].status, "completed");
+  assert.equal(office.saveRoutine(m.id, { time: "08:00", text: "바꾼 루틴", enabled: true }, first.id).lastRunDay, start);
+
+  const restartedTransport = new FakeCodex();
+  const restarted = new Office(office.dataDir, restartedTransport, async () => {}, project);
+  await restarted.connectInfo("/fake/codex");
+  time = routineTimeAt(start, "23:58");
+  await restarted.runDueRoutines(now);
+  assert.equal(workTurns(restartedTransport).length, 1);
+  assert.equal(restarted.member(m.id).routines?.find(item => item.id === second.id)?.lastRunDay, start);
+  await restarted.runDueRoutines(now);
+  assert.equal(workTurns(restartedTransport).length, 1);
+
+  time = routineTimeAt("2026-12-11", "09:30");
+  await restarted.runDueRoutines(now);
+  assert.equal(workTurns(restartedTransport).length, 3);
+  assert.equal(routineMessages(restarted.member(m.id)).at(-1)?.text, "바꾼 루틴");
+  time = routineTimeAt("2026-12-09", "09:30");
+  await restarted.runDueRoutines(now);
+  assert.equal(workTurns(restartedTransport).length, 3);
+});
+
+test("due routines wait for the member and skip a missed date while preparing a thread", async () => {
+  const { office, transport, m } = await fixture();
+  delete m.journey;
+  const routine = office.saveRoutine(m.id, { time: "23:59", text: "마감 루틴", enabled: true });
+  let time = routineTimeAt("2026-12-08", "23:59");
+  const now = () => time;
+  m.status = "working";
+  await office.runDueRoutines(now);
+  assert.equal(workTurns(transport).length, 0);
+  m.status = "idle";
+
+  const request = transport.request.bind(transport);
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  let signal!: () => void;
+  const preparing = new Promise<void>(resolve => { signal = resolve; });
+  transport.request = async (method, params) => {
+    if (method === "thread/start") {
+      signal();
+      await ready;
+    }
+    return request(method, params);
+  };
+  const pending = office.runDueRoutines(now);
+  await preparing;
+  time = routineTimeAt("2026-12-09", "00:00");
+  release();
+  await pending;
+  assert.equal(workTurns(transport).length, 0);
+  assert.equal(routine.lastRunDay, undefined);
+  assert.equal(routineMessages(m).length, 0);
+  assert.equal(m.status, "idle");
+  await office.runDueRoutines(now);
+  assert.equal(workTurns(transport).length, 0);
+
+  time = routineTimeAt("2026-12-09", "23:59");
+  await office.runDueRoutines(now);
+  assert.equal(workTurns(transport).length, 1);
+  assert.equal(routine.lastRunDay, "2026-12-09");
+});
+
+test("a routine that started before failure or vacation stays recorded for the day", async () => {
+  const { office, transport, m } = await fixture();
+  delete m.journey;
+  const now = () => routineTimeAt("2026-12-08", "09:00");
+  const routine = office.saveRoutine(m.id, { time: "08:00", text: "실행 후 오류", enabled: true });
+  const request = transport.request.bind(transport);
+  transport.request = async (method, params) => {
+    if (method === "turn/start" && params.input[0].text.startsWith(routine.text)) throw new Error("응답 연결이 끊겼습니다.");
+    return request(method, params);
+  };
+  await office.runDueRoutines(now);
+  assert.equal(routine.lastRunDay, "2026-12-08");
+  assert.equal(m.workLogs?.[0].status, "failed");
+  await office.runDueRoutines(now);
+  assert.equal(routineMessages(m).length, 1);
+  await office.takeVacation(m.id);
+  const returning = office.state.members.find(member => member.name === m.name)!;
+  assert.notEqual(returning.id, m.id);
+  assert.equal(returning.routines?.[0].id, routine.id);
+  assert.equal(returning.routines?.[0].lastRunDay, "2026-12-08");
+  await office.runDueRoutines(now);
+  assert.equal(routineMessages(returning).length, 0);
 });
 
 test('work journal records each command once and restores entries after restart', async () => {
@@ -966,6 +1095,26 @@ test('journal read state persists and reading running entries leaves the final r
   const restored=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);
   assert.equal(restored.member(m.id).workLogs![0].readAt,log.readAt);
   log.status='running';delete log.readAt;office.readWorkLog(m.id,log.id);assert.equal(log.readAt,undefined);
+});
+
+test('bulk journal confirmation only marks selected finished logs for the specified active or archived member', async()=>{
+  const {office,m,dir,project}=await fixture();delete m.journey;
+  const log = (id:string,status: WorkLog['status'] = 'completed'): WorkLog => ({id,request:id,status,startedAt:1,finishedAt:status==='running'?undefined:2,items:[]});
+  m.workLogs = [log('first'),log('second','interrupted'),log('running','running'),log('new')];
+  const archived = {...m,id:'archived',archivedAt:Date.now(),workLogs:[log('first')]};
+  office.state.archives.push(archived);
+  office.readWorkLogs(m.id,['first','second','running']);
+  const confirmedAt=m.workLogs[0].readAt;
+  assert.ok(confirmedAt);
+  assert.deepEqual(m.workLogs.map(log=>!!log.readAt),[true,true,false,false]);
+  assert.equal(archived.workLogs[0].readAt,undefined);
+  office.readWorkLogs(m.id,['first']);
+  assert.equal(m.workLogs[0].readAt,confirmedAt);
+  office.readWorkLogs(archived.id,['first']);
+  office.save();
+  const restored=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);
+  assert.deepEqual(restored.member(m.id).workLogs?.map(log=>!!log.readAt),[true,true,false,false]);
+  assert.ok(restored.state.archives.find(member=>member.id===archived.id)?.workLogs?.[0].readAt);
 });
 
 test('Erin records greetings and each follow-up in her shared journal without extra model calls', async()=>{
@@ -1110,6 +1259,89 @@ test('existing departments snapshot legacy To-Do once while new departments in t
   assert.equal(readFileSync(path.join(project,'To-Do.md'),'utf8'),'루트 외부 수정');
 });
 
+test("changing a staffed department rebinds its existing work threads and keeps their history", async () => {
+  const { office, transport, d, m, dir, project } = await fixture();
+  const nextProject = path.join(dir, "next-project");
+  mkdirSync(nextProject);
+  const oldFolder = realpathSync(project), nextFolder = realpathSync(nextProject);
+  writeFileSync(path.join(project, "AGENTS.md"), "이전 프로젝트 규칙");
+  writeFileSync(path.join(nextProject, "AGENTS.md"), "새 프로젝트 규칙");
+  const manager = office.hire(d.id, "팀장", "팀장", "one", "project", "manager");
+  const accountant = office.hire(d.id, "경리", "경리", "one", "project", "accountant");
+  const otherDept = office.createDepartment("별도 부서", project);
+  const other = office.hire(otherDept.id, "별도 팀원", "개발자", "one");
+  for (const member of [m, manager, accountant, other]) {
+    delete member.journey;
+    await office.send(member.id, "[이전 작업 파일](./README.md)");
+  }
+  const ids = [m, manager, accountant, other].map(member => member.threadId);
+  const routine = office.saveRoutine(m.id, { time: "09:00", text: "새 폴더에서 매일 업무", enabled: true });
+  const todo = office.saveDepartmentTodo(d.id, "이전 폴더의 To-Do", null);
+  const request = transport.request.bind(transport);
+  transport.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method !== "thread/unsubscribe") return result;
+    queueMicrotask(() => transport.emit("notification", { method: "thread/closed", params: { threadId: params.threadId } }));
+    return { status: "unsubscribed" };
+  };
+
+  const start = transport.requests.length;
+  office.updateDepartment(d.id, d.name, nextProject);
+  assert.equal(m.messages.find(message => message.role === "user")?.projectPath, oldFolder);
+  assert.equal(m.routines?.[0].id, routine.id);
+  assert.equal(readFileSync(todo.path, "utf8"), "이전 폴더의 To-Do");
+  assert.equal(office.readDepartmentTodo(d.id).exists, false);
+  await office.send(manager.id, "새 폴더에서 팀장 업무");
+  await office.runDueRoutines(() => Date.parse("2026-12-08T12:00:00+09:00"));
+  await office.send(accountant.id, "공용 경리 업무");
+  await office.send(other.id, "별도 부서 업무");
+  assert.deepEqual([m, manager, accountant, other].map(member => member.threadId), ids);
+
+  const calls = transport.requests.slice(start);
+  for (const threadId of ids.slice(0, 2)) {
+    const work = calls.filter(call => call.params.threadId === threadId);
+    assert.deepEqual(work.map(call => call.method), ["thread/unsubscribe", "thread/resume", "turn/start"]);
+    const resume = work[1].params, turn = work[2].params;
+    assert.equal(resume.cwd, nextFolder);
+    assert.ok(resume.developerInstructions.includes(nextFolder));
+    assert.deepEqual(resume.runtimeWorkspaceRoots, [nextFolder]);
+    assert.equal(turn.cwd, nextFolder);
+    assert.deepEqual(turn.runtimeWorkspaceRoots, [nextFolder]);
+    assert.deepEqual(turn.sandboxPolicy.writableRoots, [nextFolder]);
+    assert.match(turn.input[0].text, /새 프로젝트 규칙/);
+    assert.doesNotMatch(turn.input[0].text, /이전 프로젝트 규칙/);
+  }
+  for (const threadId of ids.slice(2)) {
+    const work = calls.filter(call => call.params.threadId === threadId);
+    assert.deepEqual(work.map(call => call.method), ["turn/start"]);
+    assert.equal(work[0].params.cwd, threadId === accountant.threadId ? project : oldFolder);
+  }
+  const restored = new Office(office.dataDir, new FakeCodex(), async () => {}, project);
+  assert.equal(restored.department(d.id).projectPath, nextFolder);
+  assert.equal(restored.member(m.id).threadId, ids[0]);
+  assert.equal(restored.member(m.id).messages.find(message => message.role === "user")?.projectPath, oldFolder);
+});
+
+test("only active work in the affected department blocks a folder change", async () => {
+  const { office, transport, d, m, dir, project } = await fixture();
+  const nextProject = path.join(dir, "next-project");
+  mkdirSync(nextProject);
+  delete m.journey;
+  transport.hold = true;
+  const active = office.send(m.id, "현재 업무");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.throws(() => office.updateDepartment(d.id, "새 이름", nextProject), /진행 중인 업무/);
+  assert.equal(d.projectPath, realpathSync(project));
+  assert.equal(d.name, "제품 개발");
+  office.updateDepartment(d.id, "새 이름", project);
+  const other = office.createDepartment("별도 부서", project);
+  office.updateDepartment(other.id, other.name, nextProject);
+  transport.complete(m.threadId!, "turn-1", "완료했습니다.");
+  await active;
+  office.updateDepartment(d.id, d.name, nextProject);
+  assert.equal(d.projectPath, realpathSync(nextProject));
+});
+
 test('department guidelines link the project file and refresh existing sessions on the next instruction',async()=>{
   const {office,transport,d,m,project}=await fixture();delete m.journey;
   assert.equal(office.readDepartmentGuidelines(d.id).exists,false);
@@ -1178,9 +1410,17 @@ test('accountant guidelines read and edit the Office project rather than the sel
 test('lounge confirmation preserves concurrent completions and source journals; shared note and per-member composer height persist',async()=>{
  const {office,m,dir,project}=await fixture();delete m.journey;
  await office.send(m.id,'첫 구현');
- const first=office.state.loungeCompletions!.map(i=>i.id);assert.equal(first.length,1);assert.equal(office.state.loungeCompletions![0].summary,'첫 구현');
- await office.send(m.id,'새로 도착한 구현');office.acknowledgeLoungeCompletions(first);
- assert.equal(office.state.loungeCompletions!.length,1);assert.equal(office.state.loungeCompletions![0].summary,'새로 도착한 구현');assert.equal(m.workLogs!.length,2);assert.equal(m.workResults!.length,2);
+ const first=office.state.loungeCompletions!.map(i=>i.id);assert.equal(first.length,1);
+ assert.equal(office.state.loungeCompletions![0].summary,'확인했습니다.');
+ assert.equal(office.state.loungeCompletions![0].messageId,m.messages.find(message=>message.text==='첫 구현')?.id);
+ office.state.loungeCompletions![0].at-=86_400_000;
+ office.save();
+ const restoredBeforeAck=new Office(path.join(dir,'data'),new FakeCodex(),async()=>{},project);
+ assert.deepEqual(restoredBeforeAck.state.loungeCompletions?.map(item=>item.id),first);
+ await office.send(m.id,'새로 도착한 구현');
+ assert.deepEqual(office.state.loungeCompletions?.map(item=>item.messageId),m.messages.filter(message=>message.role==='user').map(message=>message.id));
+ office.acknowledgeLoungeCompletions(first);
+ assert.equal(office.state.loungeCompletions!.length,1);assert.equal(office.state.loungeCompletions![0].messageId,m.messages.find(message=>message.text==='새로 도착한 구현')?.id);assert.equal(m.workLogs!.length,2);assert.equal(m.workResults!.length,2);
  office.setSharedNote('회사 전체 메모','');assert.throws(()=>office.setSharedNote('오래된 편집',''),/변경되었습니다/);assert.throws(()=>office.setSharedNote('x'.repeat(60001),'회사 전체 메모'),/60,000/);
  office.setComposerHeight(m.id,240);assert.throws(()=>office.setComposerHeight(m.id,600),/64~480/);assert.throws(()=>office.setComposerHeight(m.id,120.5),/64~480/);assert.throws(()=>office.acknowledgeLoungeCompletions([1] as any),/ID/);
  office.acknowledgeLoungeCompletions(office.state.loungeCompletions!.map(i=>i.id));office.save();

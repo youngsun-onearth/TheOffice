@@ -5,15 +5,15 @@ import { teamActive } from './team-protocol';
 import { MANAGER_TRANSPORT, MANAGER_QA_POLICY, TEAM_LEAD_DUTIES, TEAM_TASK_ATTEMPT_LIMIT, managerDirective, managerRoster, workerQuestion } from './team-directives';
 
 export interface TeamHost {
-  result(id: string, text: string, attention: boolean,title?:string): void;
+  result(id: string, text: string, attention: boolean, completion?: {messageId?: string; report?: string}): void;
   remaining(): number | null;
   refresh(): Promise<void>;
-  execute(id: string, prompt: string, internal: boolean, allowed: () => boolean): Promise<string>;
+  execute(id: string, prompt: string, internal: boolean, allowed: () => boolean, onMessage: (id: string) => void): Promise<string>;
   interrupt(id: string): Promise<void>;
   walk(id: string, managerId: string, back: boolean, allowed: () => boolean, purpose?: 'question' | 'report'): Promise<void>;
   persist(run: TeamRun): void;
   publish(): void;
-  release(run: TeamRun): void;
+  release(run: TeamRun, messageId?: string): void;
 }
 export class TeamCoordinator {
   private executing = new Set<string>();
@@ -24,6 +24,7 @@ export class TeamCoordinator {
   private wake?: () => void;
   private timer?: NodeJS.Timeout;
   private finished = false;
+  private managerMessageId?: string;
   constructor(readonly run: TeamRun, private host: TeamHost) {}
   private signal() { this.wake?.(); }
   private save() { this.host.persist(this.run); }
@@ -43,11 +44,11 @@ export class TeamCoordinator {
     for (const id of this.executing) void this.host.interrupt(id).catch(() => {});
     this.signal();
   }
-  private async execute(id: string, prompt: string, internal: boolean) {
+  private async execute(id: string, prompt: string, internal: boolean, onMessage: (id: string) => void) {
     this.checkBudget();
     if (!teamActive(this.run)) throw new Error('팀 업무가 중지되었습니다.');
     this.executing.add(id);
-    try { return await this.host.execute(id, prompt, internal, () => teamActive(this.run)); }
+    try { return await this.host.execute(id, prompt, internal, () => teamActive(this.run), onMessage); }
     finally { this.executing.delete(id); }
   }
   private holdAtLimit(task: TeamTask, held: Set<TeamTask>) {
@@ -117,7 +118,7 @@ export class TeamCoordinator {
         let firstAnswer = '';
         for (let delivery = 0; delivery < 2; delivery++) {
           const answer = await this.execute(this.run.managerId,
-            `[팀장 업무 조율]\n<office_team_lead>\n${TEAM_LEAD_DUTIES}\n${MANAGER_TRANSPORT}\n</office_team_lead>\n\n${MANAGER_QA_POLICY}\n\n${TEAM_USAGE_POLICY}\n\n현재 부서 전용 To-Do 경로:\n${this.run.todoPath || "과거 기록에 경로 없음 · 전달된 원문만 사용"}\n\n현재 팀원:\n${managerRoster(this.run)}\n\n현재 배정과 상태:\n${JSON.stringify(this.run.tasks)}\n\n이전 팀 업무보고서:\n${this.run.managerReport || '아직 없음'}\n\n이번 전달:\n${context}`, true);
+            `[팀장 업무 조율]\n<office_team_lead>\n${TEAM_LEAD_DUTIES}\n${MANAGER_TRANSPORT}\n</office_team_lead>\n\n${MANAGER_QA_POLICY}\n\n${TEAM_USAGE_POLICY}\n\n현재 부서 전용 To-Do 경로:\n${this.run.todoPath || "과거 기록에 경로 없음 · 전달된 원문만 사용"}\n\n현재 팀원:\n${managerRoster(this.run)}\n\n현재 배정과 상태:\n${JSON.stringify(this.run.tasks)}\n\n이전 팀 업무보고서:\n${this.run.managerReport || '아직 없음'}\n\n이번 전달:\n${context}`, true, id => { this.managerMessageId ??= id; });
           if (!delivery) firstAnswer = answer;
           if (!teamActive(this.run)) return firstAnswer;
           this.event('팀장 답변·보고서', answer, visitor?.task, this.run.managerId);
@@ -161,10 +162,11 @@ export class TeamCoordinator {
     // The manager prompt is forwarded verbatim. Transport instructions are separate.
     const transport = `\n\n<office_team_channel>\n${TEAM_USAGE_POLICY}\n담당 업무에 필요한 질문은 팀장에게 전달됩니다. 질문이 있으면 최종 응답 전체를 <team_question>질문 내용</team_question>로 보내고 기다리세요. 사용자만 결정할 수 있는 질문은 <user_question>질문</user_question>으로 대표에게 보내세요. request_user_input 도구 질문도 대표에게 전달됩니다. 팀장 답변을 받은 뒤 같은 업무를 계속 진행하세요. 업무를 마치면 최종 답변으로 팀장에게 완료 보고를 제출하세요. 개인 업무일지와 앱 팀 보고서 파일을 직접 작성하지 마세요.\n</office_team_channel>`;
     let prompt = task.instruction;
+    let messageId: string | undefined;
     try {
       this.event('업무 배정·지시', task.instruction, task, task.memberId);
       while (teamActive(this.run)) {
-        const answer = await this.execute(task.memberId, prompt + transport, false);
+        const answer = await this.execute(task.memberId, prompt + transport, false, id => { messageId ??= id; });
         if (!teamActive(this.run)) break;
         const question = workerQuestion(answer);
         if (question) {
@@ -188,7 +190,7 @@ export class TeamCoordinator {
       }
     } finally {
       if (!teamActive(this.run) && ['running','questioning','reporting'].includes(task.status)) task.status = 'interrupted';
-      this.host.result(assignee, task.reason || task.report || this.run.reason || '팀 업무가 중단되었습니다.', task.status !== 'completed',task.title);
+      this.host.result(assignee, task.reason || task.report || this.run.reason || '팀 업무가 중단되었습니다.', task.status !== 'completed', { messageId, report: task.report });
       this.save();
     }
   }
@@ -232,7 +234,7 @@ export class TeamCoordinator {
       if (this.run.status === 'stopping') this.run.status = 'stopped';
       this.finished = true; this.run.finishedAt = Date.now();
       try { this.event('팀 업무 종료', this.run.reason || this.run.status); }
-      finally { this.host.release(this.run); }
+      finally { this.host.release(this.run, this.managerMessageId); }
     }
   }
 }

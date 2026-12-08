@@ -75,6 +75,12 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     assert.equal(snapshot.state.members.find(m=>m.id===data.m.id).workLogs[1].prompt,fullPrompt);
     await page.waitForTimeout(250);
     await page.screenshot({path:'.test-artifacts/journal-cabinet-ui.png'});
+    const readAll=dialog.getByRole('button',{name:'전체 확인',exact:true});
+    await readAll.click();
+    await stateWhen(page,s=>s.state.members.find(m=>m.id===data.m.id).workLogs.every(log=>log.readAt));
+    await page.waitForFunction(()=>!document.querySelector('.journal-entries .unread-badge'));
+    assert.equal(await readAll.isDisabled(),true);
+    assert.equal(await dialog.locator('.journal-entry').count(),2);
     await page.getByRole('button',{name:'업무일지 닫기'}).click();
     await page.locator('.department-item').filter({hasText:'다른 부서'}).click();
     await page.getByRole('button',{name:'캐비닛 업무일지 열기',exact:true}).click();
@@ -96,6 +102,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
     assert.match(await dialog.locator('.journal-entry').first().innerText(),/현재 업무를 짧게 알려줘/);
     await page.waitForTimeout(300);
     await page.screenshot({path:'.test-artifacts/erin-journal-ui.png'});
-    console.log('PASS: cabinet opens journals, per-command summaries, newest first, department isolation');
+    await readAll.click();
+    await stateWhen(page,s=>s.state.members.find(m=>m.id===erin.id).workLogs.every(log=>log.readAt));
+    console.log('PASS: journal summaries, individual and bulk confirmation, selected member scope, department isolation');
   }finally{await app.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -137,8 +137,15 @@
 .focus-meeting-control:has(.venture-launch) { transform: translate(-50%,-70%); }
 .venture-launch { background: #624d25; border-color: #826832; }
 .venture-launch:hover { background: #755c2d; }
-.venture-cabinet-prop { left: 86.2%; top: 50%; width: 5.4%; height: 7.4%; }
-.venture-cabinet-prop > span { background: #f1e2b4; color: #493b25; }
+.office-view .scranton-scene.refined-scene:has(.venture-cabinet-prop) {
+  min-width: calc(650px * var(--scene-zoom, 1));
+}
+.venture-cabinet-prop { container-type: normal; }
+.venture-cabinet-prop > span {
+  left: 50%; right: auto; bottom: 7%; transform: translateX(-50%);
+  padding: 1px 3px; font-size: clamp(4px, 1.5cqw, 9px); white-space: nowrap;
+  background: #f1e2b4; color: #493b25;
+}
 .venture-dialog { width: min(850px,calc(100vw - 30px)); max-height: calc(100vh - 38px); display: flex; flex-direction: column; }
 .venture-dialog > header { flex: 0 0 auto; }
 .venture-body { min-height: 0; padding: 18px 22px; overflow: auto; }

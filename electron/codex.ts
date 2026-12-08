@@ -4,10 +4,11 @@ import {
   execFile,
 } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { windowsCodexCandidates } from "./windows-codex";
 
 export interface CodexTransport extends EventEmitter {
   request(method: string, params: unknown, options?: CodexRequestOptions): Promise<any>;
@@ -28,7 +29,20 @@ export class CodexRpcError extends Error {
 }
 
 export async function findCodex(preferred?: string): Promise<string> {
-  if (preferred && existsSync(preferred)) return preferred;
+  const isFile = (file: string) => statSync(file, { throwIfNoEntry: false })?.isFile();
+  if (process.platform === "win32") {
+    const explicit = preferred || process.env.CODEX_CLI_PATH;
+    if (explicit && existsSync(explicit)) {
+      if (!path.isAbsolute(explicit) || path.extname(explicit).toLowerCase() !== ".exe" || !isFile(explicit))
+        throw new Error("Windows에서는 명령 래퍼 대신 Codex의 codex.exe 파일을 선택해 주세요.");
+      return explicit;
+    }
+    for (const candidate of windowsCodexCandidates(process.env, homedir(), process.arch))
+      if (existsSync(candidate) && isFile(candidate)) return candidate;
+    throw new Error("Codex CLI를 찾을 수 없습니다. 연결 및 설정에서 codex.exe를 선택해 주세요.");
+  }
+  for (const candidate of [preferred, process.env.CODEX_CLI_PATH])
+    if (candidate && path.isAbsolute(candidate) && existsSync(candidate) && isFile(candidate)) return candidate;
   const fromPath = await new Promise<string>((resolve) => {
     execFile(
       "/bin/zsh",
@@ -42,6 +56,7 @@ export async function findCodex(preferred?: string): Promise<string> {
     "/opt/homebrew/bin/codex",
     "/usr/local/bin/codex",
     path.join(homedir(), ".npm-global/bin/codex"),
+    path.join(homedir(), ".local/bin/codex"),
   ])
     if (existsSync(p)) return p;
   for (const root of [
@@ -81,21 +96,22 @@ export class CodexClient extends EventEmitter implements CodexTransport {
   >();
   private diagnostics = "";
   async start(binary: string) {
-    const shellPath = await new Promise<string>((resolve) =>
+    const shellPath = process.platform === "darwin" ? await new Promise<string>((resolve) =>
       execFile(
         "/bin/zsh",
         ["-lc", 'print -r -- "$PATH"'],
         { timeout: 5000 },
         (_e, out) => resolve(out.trim()),
       ),
-    );
+    ) : undefined;
     const child = spawn(binary, ["app-server", "--listen", "stdio://"], {
       env: {
         ...process.env,
-        PATH: shellPath || process.env.PATH,
+        ...(shellPath ? { PATH: shellPath } : {}),
         NO_COLOR: "1",
       },
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
     });
     this.child = child;
     this.emit('connection-diagnostic', {event: 'server-start', serverPid: child.pid, appVersion: require('../package.json').version});

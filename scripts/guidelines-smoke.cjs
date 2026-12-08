@@ -21,7 +21,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   await select('개발 A');await page.waitForTimeout(250);
   const board=page.locator('.department-guidelines-board');assert.equal(await board.isVisible(),true);
   const boardBox=await board.boundingBox();
-  for(const name of ['벽 옆 팀원 대화 열기','벽 옆 팀원 퇴사 처리','벽 옆 팀원 해고']){
+  for(const name of ['벽 옆 팀원 대화 열기','벽 옆 팀원 휴가 보내기','벽 옆 팀원 해고']){
     const box=await page.getByRole('button',{name,exact:true}).boundingBox();
     assert.ok(box&&boardBox);assert.ok(!(box.x<boardBox.x+boardBox.width&&box.x+box.width>boardBox.x&&box.y<boardBox.y+boardBox.height&&box.y+box.height>boardBox.y),'board overlaps '+name);
   }
